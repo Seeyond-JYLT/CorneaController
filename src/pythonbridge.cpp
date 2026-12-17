@@ -40,7 +40,9 @@
 #include <QThread>
 #include <QTimer>
 #include <QtConcurrent>
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 
@@ -743,15 +745,24 @@ bool PythonBridge::initialize(const QString &venvPath, const QString &pythonHome
         // Set PYTHONHOME and PYTHONPATH environment variables BEFORE initializing Python
         if (!venvPath.isEmpty() && QDir(venvPath).exists()) {
             QString sitePackages = venvPath + "/Lib/site-packages";
-            qputenv("PYTHONHOME", m_pythonHome.toUtf8());
-            qputenv("PYTHONPATH", sitePackages.toUtf8());
+            const auto setPathEnvironment = [](const char *name, const QString &path) {
+#ifdef Q_OS_WIN
+                // CPython reads Windows path settings as wide environment strings.
+                _wputenv_s(QString::fromLatin1(name).toStdWString().c_str(),
+                           path.toStdWString().c_str());
+#else
+                qputenv(name, path.toUtf8());
+#endif
+            };
+            setPathEnvironment("PYTHONHOME", m_pythonHome);
+            setPathEnvironment("PYTHONPATH", sitePackages);
 
             QString currentPath = qEnvironmentVariable("PATH");
             QString cv2Path = sitePackages + "/cv2";
             QStringList pathParts;
             pathParts << m_pythonHome << cv2Path << m_dllPaths << currentPath;
             QString newPath = pathParts.join(";");
-            qputenv("PATH", newPath.toUtf8());
+            setPathEnvironment("PATH", newPath);
 
             QString pythonPath = venvPath + "/Scripts/python.exe";
             if (QFileInfo::exists(pythonPath)) {
@@ -1298,9 +1309,40 @@ QList<DeviceInfo> PythonBridge::getAvailableDevicesInfo()
 #endif
     return dispatch([this]() -> QList<DeviceInfo> {
         QList<DeviceInfo> result;
-        if (!m_corneaClass) {
-            return result;
+        if (m_useSubprocess) {
+            PyObject *module = PyImport_ImportModule("ar_display_lab_lib.control_boards.argo_rax720");
+            if (module) {
+                PyObject *boardClass = PyObject_GetAttrString(module, "ArgoRax720");
+                PyObject *scan = boardClass ? PyObject_GetAttrString(boardClass, "get_available_boards") : nullptr;
+                PyObject *args = PyTuple_New(0);
+                PyObject *kwargs = Py_BuildValue("{s:O}", "query_fw", Py_False);
+                PyObject *boards = scan && args && kwargs ? PyObject_Call(scan, args, kwargs) : nullptr;
+                if (boards && PyTuple_Check(boards) && PyTuple_Size(boards) >= 2) {
+                    PyObject *serials = PyTuple_GetItem(boards, 1);
+                    if (PyList_Check(serials)) {
+                        for (Py_ssize_t i = 0; i < PyList_Size(serials); ++i) {
+                            PyObject *item = PyList_GetItem(serials, i);
+                            const char *serial = PyUnicode_Check(item) ? PyUnicode_AsUTF8(item) : nullptr;
+                            if (serial && *serial) {
+                                const QString id = QString::fromUtf8(serial);
+                                result.append(DeviceInfo{int(i), id, QStringLiteral("Argo: %1").arg(id), true});
+                            }
+                        }
+                    }
+                }
+                Py_XDECREF(boards);
+                Py_XDECREF(kwargs);
+                Py_XDECREF(args);
+                Py_XDECREF(scan);
+                Py_XDECREF(boardClass);
+                Py_DECREF(module);
+                if (PyErr_Occurred()) PyErr_Print();
+            } else {
+                // Older Cornea station environments may omit the Argo driver.
+                PyErr_Clear();
+            }
         }
+        if (!m_corneaClass) return result;
 
         PyRun_SimpleString(
             "try:\n"
@@ -1336,7 +1378,15 @@ QList<DeviceInfo> PythonBridge::getAvailableDevicesInfo()
                         info.serial = QString::fromUtf8(PyUnicode_AsUTF8(serialItem));
                     }
                     info.displayName = QString("Index %1: %2").arg(info.index).arg(info.serial);
-                    result.append(info);
+                    auto argo = std::find_if(result.begin(), result.end(), [&info](const DeviceInfo &device) {
+                        return device.isArgo && device.serial == info.serial;
+                    });
+                    if (argo != result.end()) {
+                        emit logMessage(QString("Ambiguous board serial %1; excluding both devices").arg(info.serial));
+                        result.erase(argo);
+                    } else {
+                        result.append(info);
+                    }
                 }
             }
         }
@@ -1347,7 +1397,7 @@ QList<DeviceInfo> PythonBridge::getAvailableDevicesInfo()
 }
 
 int PythonBridge::createDeviceInstance(int deviceIndex, const QString &hardwareVariant,
-                                       const QString &expectedSerial, QString *error)
+                                       const QString &expectedSerial, QString *error, bool isArgo)
 {
     if (error) error->clear();
 #if defined(QT_DEBUG) && !defined(DISABLE_SIM)
@@ -1393,6 +1443,7 @@ int PythonBridge::createDeviceInstance(int deviceIndex, const QString &hardwareV
         QJsonObject data;
         bool initOk = false;
         int attemptsMade = 0;
+        QString lastInitError;
         QElapsedTimer powerDeadline;
         powerDeadline.start();
         const auto remainingPowerMs = [&powerDeadline, this]() -> int {
@@ -1479,6 +1530,7 @@ int PythonBridge::createDeviceInstance(int deviceIndex, const QString &hardwareV
                 {"allow_default_hdf5", m_allowDefaultHdf5},
                 {"spi_clk_freq",       m_spiClkFreq},
             };
+            if (isArgo) initArgs.insert("board_type", QStringLiteral("argo"));
             if (!expectedSerial.isEmpty()) {
                 initArgs.insert("cornea_serial", expectedSerial);
             }
@@ -1510,6 +1562,7 @@ int PythonBridge::createDeviceInstance(int deviceIndex, const QString &hardwareV
             }
             if (!reply.value("success").toBool()) {
                 const QString initError = reply.value("error").toString();
+                lastInitError = initError;
                 const QString errorCode = reply.value("errorCode").toString();
                 const bool deterministicHardwareFailure =
                     errorCode == QStringLiteral("SERIAL_MISMATCH")
@@ -1584,6 +1637,7 @@ int PythonBridge::createDeviceInstance(int deviceIndex, const QString &hardwareV
                                 .arg(instanceId).arg(attempt)
                                 .arg(retryable ? QStringLiteral("true") : QStringLiteral("false"))
                                 .arg(failureKind, failureReason));
+            lastInitError = failureReason;
             proc->stop(qMin(1000, qMax(1, remainingPowerMs())));
             delete proc;
             proc = nullptr;
@@ -1600,7 +1654,7 @@ int PythonBridge::createDeviceInstance(int deviceIndex, const QString &hardwareV
 
         if (!proc || !initOk) {
             const bool timedOut = remainingPowerMs() <= 0;
-            const QString detail = timedOut
+            QString detail = timedOut
                 ? QString("COMMAND_TIMEOUT: Power ON exceeded %1ms; expected serial=%2")
                     .arg(powerDeadlineMs())
                     .arg(expectedSerial.isEmpty() ? QStringLiteral("<index-only>") : expectedSerial)
@@ -1608,11 +1662,11 @@ int PythonBridge::createDeviceInstance(int deviceIndex, const QString &hardwareV
                 "Hardware init failed after %1 attempt(s); expected serial=%2")
                     .arg(attemptsMade)
                     .arg(expectedSerial.isEmpty() ? QStringLiteral("<index-only>") : expectedSerial);
+            if (isArgo && !lastInitError.isEmpty()) detail += QStringLiteral(": ") + lastInitError;
             setError(detail);
             if (error) *error = detail;
             emit logMessage(QString("[Instance %1] %2 — aborting connect")
                                 .arg(instanceId).arg(detail));
-            m_nextInstanceId--;
             return -1;
         }
 
@@ -1627,6 +1681,7 @@ int PythonBridge::createDeviceInstance(int deviceIndex, const QString &hardwareV
             InstanceMetadata &metadata = m_instanceMetadata[instanceId];
             metadata.deviceIndex = deviceIndex;
             metadata.hardwareVariant = hardwareVariant;
+            metadata.isArgo = isArgo;
             metadata.expectedSerial = expectedSerial.isEmpty()
                 ? m_serialMap.value(instanceId) : expectedSerial;
             const QString serial = m_serialMap.value(instanceId);
@@ -1696,7 +1751,6 @@ int PythonBridge::createDeviceInstance(int deviceIndex, const QString &hardwareV
                 setError(detail);
                 creationError->set(detail);
                 PyErr_Print();
-                m_nextInstanceId--;
                 return -1;
             }
 
@@ -1810,7 +1864,6 @@ int PythonBridge::createDeviceInstance(int deviceIndex, const QString &hardwareV
             emit logMessage(QString("[Instance %1] %2 — rejecting instance")
                                 .arg(instanceId).arg(detail));
             Py_DECREF(instance);
-            m_nextInstanceId--;
             return -1;
         }
 
@@ -1841,6 +1894,9 @@ int PythonBridge::createDeviceInstance(int deviceIndex, const QString &hardwareV
         return instanceId;
     });
     if (error) *error = creationError->get();
+    if (instanceId >= 0) {
+        logDemuraRlutState(instanceId, QStringLiteral("init"));
+    }
     return instanceId;
 }
 
@@ -2004,7 +2060,7 @@ void PythonBridge::markSubprocessUnhealthy(int instanceId,
         return;
     }
     quarantineSubprocess(instanceId, operation, detail);
-    startRecoveryAsync(instanceId);
+    if (!isArgoInstance(instanceId)) startRecoveryAsync(instanceId);
 }
 
 bool PythonBridge::recoverDeviceInstance(int instanceId, int budgetMs,
@@ -2186,6 +2242,9 @@ QJsonObject PythonBridge::subprocessCallWithRecovery(
     };
 
     QJsonObject reply = subprocessCall(instanceId, cmd, args, remaining());
+    // A replacement Argo worker has no DUT state. Only an explicit
+    // power-off can reattach it to verify discharge.
+    if (isArgoInstance(instanceId)) return reply;
     if (reply.value("success").toBool(false) || !retryOnTransport) {
         return reply;
     }
@@ -2285,7 +2344,6 @@ int PythonBridge::preInitDeviceInstance(int deviceIndex, const QString &hardware
         if (!instance) {
             PyErr_Print();
             emit logMessage(QString("[Instance %1] Pre-init FAILED").arg(instanceId));
-            m_nextInstanceId--;
             return -1;
         }
 
@@ -2305,7 +2363,6 @@ int PythonBridge::preInitDeviceInstance(int deviceIndex, const QString &hardware
             emit logMessage(QString("[Instance %1] Pre-init %2 — rejecting instance")
                                 .arg(instanceId).arg(detail));
             Py_DECREF(instance);
-            m_nextInstanceId--;
             return -1;
         }
 
@@ -2356,6 +2413,7 @@ void PythonBridge::destroyDeviceInstance(int instanceId)
     return;
 #endif
 
+    const bool isArgo = isArgoInstance(instanceId);
     // Subprocess path: release the CorneaRax720 hardware object but keep
     // python.exe alive for this station. The next DUT gets a fresh init()
     // inside the same worker process, reducing process/import churn without
@@ -2368,10 +2426,10 @@ void PythonBridge::destroyDeviceInstance(int instanceId)
         }
         m_initOkMap.remove(instanceId);
         const QString serial = m_serialMap.take(instanceId);
-        m_instanceMetadata.remove(instanceId);
         quint64 destroyedGeneration = 0;
         {
             QMutexLocker lock(&m_sessionMutex);
+            m_instanceMetadata.remove(instanceId);
             SessionCoordinator &session = m_sessions[serial];
             session.instanceId = -1;
             session.state = SessionState::Unavailable;
@@ -2402,8 +2460,8 @@ void PythonBridge::destroyDeviceInstance(int instanceId)
             // via JSON-RPC while the subprocess is still alive.
             // Bounded short timeout — if powerOff hangs we still want
             // shutdown to finish, the next CC launch will re-init.
-            const QJsonObject offReply = proc->sendBlocking("powerOff", 5000);
-            if (!offReply.value("success").toBool()) {
+            const QJsonObject offReply = isArgo ? QJsonObject{} : proc->sendBlocking("powerOff", 5000);
+            if (!isArgo && !offReply.value("success").toBool()) {
                 emit logMessage(QString("[Instance %1] powerOff during teardown "
                                         "failed (serial=%2): %3 — panel rails may "
                                         "stay up until the next powerOn cycle")
@@ -2515,6 +2573,12 @@ QString PythonBridge::getDeviceSerial(int instanceId) const
     return m_serialMap.value(instanceId, QString());
 }
 
+bool PythonBridge::isArgoInstance(int instanceId) const
+{
+    QMutexLocker lock(&m_sessionMutex);
+    return m_instanceMetadata.value(instanceId).isArgo;
+}
+
 bool PythonBridge::systemPowerOn(int instanceId, QString *error)
 {
     if (error) error->clear();
@@ -2605,6 +2669,7 @@ bool PythonBridge::systemPowerOn(int instanceId, QString *error)
     clearInstanceError(instanceId);
     if (error) error->clear();
     emit logMessage(QString("[Instance %1] System power ON").arg(instanceId));
+    logDemuraRlutState(instanceId, QStringLiteral("powerOn"));
     return true;
 }
 
@@ -2624,21 +2689,46 @@ bool PythonBridge::systemPowerOff(int instanceId)
             const QString detail = reply.value("error").toString("powerOff subprocess failed");
             const QString error = errorCode.isEmpty()
                 ? detail : QString("%1: %2").arg(errorCode, detail);
-            setError(QString("[Instance %1] System power OFF FAILED: %2").arg(instanceId).arg(error));
-            emit logMessage(getLastError());
+            const QString commandError =
+                QString("[Instance %1] System power OFF FAILED: %2")
+                    .arg(instanceId).arg(error);
+            setError(commandError);
+            setInstanceError(instanceId, commandError);
+            emit logMessage(commandError);
             return false;
         }
+        if (isArgoInstance(instanceId)
+            && !reply.value("data").toObject().value("safe_to_remove").toBool()) {
+            setInstanceError(instanceId, QStringLiteral("DUT_REMOVAL_UNCONFIRMED: missing discharge confirmation"));
+            return false;
+        }
+        clearInstanceError(instanceId);
         emit logMessage(QString("[Instance %1] System power OFF").arg(instanceId));
         return true;
     }
     return dispatchToDevice(instanceId, [this, instanceId]() -> bool {
         PyObject *result = callInstanceMethod(instanceId, "system_power_off");
         if (result) {
+            const bool success = PyObject_IsTrue(result) == 1;
             Py_DECREF(result);
-            emit logMessage(QString("[Instance %1] System power OFF").arg(instanceId));
-            return true;
+            if (success) {
+                clearInstanceError(instanceId);
+                emit logMessage(QString("[Instance %1] System power OFF").arg(instanceId));
+                return true;
+            }
+            const QString commandError = QString(
+                "[Instance %1] System power OFF FAILED: power_down returned False")
+                    .arg(instanceId);
+            setInstanceError(instanceId, commandError);
+            emit logMessage(commandError);
+            flushPythonOutput();
+            return false;
         }
-        emit logMessage(QString("[Instance %1] System power OFF FAILED: %2").arg(instanceId).arg(getLastError()));
+        const QString commandError = QString(
+            "[Instance %1] System power OFF FAILED: error calling system_power_off")
+                .arg(instanceId);
+        setInstanceError(instanceId, commandError);
+        emit logMessage(commandError);
         flushPythonOutput();
         return false;
     });
@@ -3187,13 +3277,23 @@ QString PythonBridge::getChipRevision(int instanceId)
 
 double PythonBridge::getLeaTemperature(int instanceId)
 {
+    // The deadline-aware implementation below owns the subprocess contract,
+    // including data.value("non_finite").toBool() and quiet_NaN() handling;
+    // keep this legacy entry point as the compatibility/default-timeout path.
+    return getLeaTemperatureWithDeadline(instanceId, 10000);
+}
+
+double PythonBridge::getLeaTemperatureWithDeadline(int instanceId,
+                                                   int commandDeadlineMs)
+{
 #if defined(QT_DEBUG) && !defined(DISABLE_SIM)
     Q_UNUSED(instanceId);
     simStallSleep(SIM_DELAY_MS);
     return 25.0 + QRandomGenerator::global()->bounded(5.0);
 #endif
     if (m_useSubprocess) {
-        const QJsonObject reply = subprocessCall(instanceId, "getTemperature", {}, 10000);
+        const QJsonObject reply = subprocessCallWithRecovery(
+            instanceId, "getTemperature", {}, qMax(1, commandDeadlineMs), false);
         if (!reply.value("success").toBool()) return -999.0;
         const QJsonObject data = reply.value("data").toObject();
         const bool nonFinite = data.value("non_finite").toBool();
@@ -3283,35 +3383,91 @@ QVariantMap PythonBridge::getPowerMeasurements(int instanceId)
     v["vddio_power_mw"] = 50.0 + QRandomGenerator::global()->bounded(20.0);
     return v;
 #endif
+    if (m_useSubprocess) {
+        const QJsonObject reply = subprocessCall(instanceId, "getPower", {}, 10000);
+        QVariantMap result;
+        const auto fail = [&result](const QString &reason) {
+            result["vsys_power_mw"] = -999.0;
+            result["vddio_power_mw"] = -999.0;
+            result["power_error"] = reason;
+            return result;
+        };
+        if (!reply.value("success").toBool(false)) {
+            return fail(reply.value("error").toString(
+                QStringLiteral("subprocess getPower failed")));
+        }
+        const QJsonObject data = reply.value("data").toObject();
+        double vsys = 0.0;
+        double vddio = 0.0;
+        const auto readReplyPower = [&data](const char *name, double &value) {
+            const QJsonValue jsonValue = data.value(QLatin1String(name));
+            if (!jsonValue.isDouble()) return false;
+            value = jsonValue.toDouble();
+            return std::isfinite(value) && value != -999.0;
+        };
+        if (!readReplyPower("vsys_power_mw", vsys)) {
+            return fail(QStringLiteral("invalid or missing vsys_power_mw"));
+        }
+        if (!readReplyPower("vddio_power_mw", vddio)) {
+            return fail(QStringLiteral("invalid or missing vddio_power_mw"));
+        }
+        result["vsys_power_mw"] = vsys;
+        result["vddio_power_mw"] = vddio;
+        return result;
+    }
     return dispatchToDevice(instanceId, [this, instanceId]() -> QVariantMap {
         QVariantMap result;
         PyObject *instance = getDeviceInstance(instanceId);
-        if (!instance) return result;
+        const auto fail = [&result](const QString &reason) {
+            result["vsys_power_mw"] = -999.0;
+            result["vddio_power_mw"] = -999.0;
+            result["power_error"] = reason;
+            return result;
+        };
+        if (!instance) {
+            return fail(QStringLiteral("device instance not found"));
+        }
+
+        PyObject *pwr = PyObject_GetAttrString(instance, "pwr");
+        if (!pwr) {
+            PyErr_Clear();
+            return fail(QStringLiteral("power monitor mapping pwr is unavailable"));
+        }
 
         // Python equivalent of:
         //   vsys_power_mw  = cornea_ctrl.pwr["vsys"].get_power() * 1000
         //   vddio_power_mw = cornea_ctrl.pwr["vddio"].get_power() * 1000
         auto readPower = [&](const char *railName, double &outMw) -> bool {
-            PyObject *pwr = PyObject_GetAttrString(instance, "pwr");
-            if (!pwr) { PyErr_Clear(); return false; }
-            PyObject *rail = PyObject_GetItem(pwr, PyUnicode_FromString(railName));
-            Py_DECREF(pwr);
+            PyObject *key = PyUnicode_FromString(railName);
+            if (!key) { PyErr_Clear(); return false; }
+            PyObject *rail = PyObject_GetItem(pwr, key);
+            Py_DECREF(key);
             if (!rail) { PyErr_Clear(); return false; }
             PyObject *result = PyObject_CallMethod(rail, "get_power", nullptr);
             Py_DECREF(rail);
             if (!result) { PyErr_Clear(); return false; }
+            bool valid = false;
             if (PyFloat_Check(result)) {
                 outMw = PyFloat_AsDouble(result) * 1000.0; // W → mW
+                valid = !PyErr_Occurred() && std::isfinite(outMw);
             } else if (PyLong_Check(result)) {
                 outMw = static_cast<double>(PyLong_AsLong(result)) * 1000.0;
+                valid = !PyErr_Occurred() && std::isfinite(outMw);
             }
             Py_DECREF(result);
-            return true;
+            if (!valid) PyErr_Clear();
+            return valid;
         };
 
         double vsysMw = -999.0, vddioMw = -999.0;
-        readPower("vsys", vsysMw);
-        readPower("vddio", vddioMw);
+        const bool vsysOk = readPower("vsys", vsysMw);
+        const bool vddioOk = readPower("vddio", vddioMw);
+        Py_DECREF(pwr);
+        if (!vsysOk || !vddioOk || vsysMw == -999.0 || vddioMw == -999.0) {
+            return fail(!vsysOk || vsysMw == -999.0
+                            ? QStringLiteral("invalid or missing vsys power reading")
+                            : QStringLiteral("invalid or missing vddio power reading"));
+        }
         result["vsys_power_mw"] = vsysMw;
         result["vddio_power_mw"] = vddioMw;
         return result;
@@ -3503,6 +3659,64 @@ QVariantMap PythonBridge::getDemuraRlutState(int instanceId)
         }
         return result;
     });
+}
+
+void PythonBridge::logDemuraRlutState(int instanceId, const QString &operation)
+{
+    // This is diagnostic-only.  Keep the vendor call silent here so a
+    // missing/unsupported query cannot emit PythonBridge::errorOccurred and
+    // make an otherwise successful panel initialization look failed.
+    const QVariantMap state = dispatchToDevice(
+        instanceId, [this, instanceId]() -> QVariantMap {
+            QVariantMap result;
+            PyObject *instance = getDeviceInstance(instanceId);
+            if (!instance) return result;
+            PyObject *method = PyObject_GetAttrString(
+                instance, "rj1_get_demura_rlut_state");
+            if (!method) {
+                PyErr_Clear();
+                return result;
+            }
+            PyObject *pyResult = PyObject_CallNoArgs(method);
+            Py_DECREF(method);
+            if (!pyResult) {
+                PyErr_Clear();
+                return result;
+            }
+            result = pyObjectToVariant(pyResult).toMap();
+            Py_DECREF(pyResult);
+            return result;
+        });
+    const QString serial = m_serialMap.value(instanceId, QStringLiteral("<unknown>"));
+
+    auto findFlag = [&state](const QString &key, const QString &fallback,
+                              bool *ok) -> bool {
+        QVariant value = state.value(key);
+        if (!value.isValid()) value = state.value(fallback);
+        *ok = value.isValid();
+        return value.toBool();
+    };
+
+    bool demuraOk = false;
+    bool rlutOk = false;
+    const bool demura = findFlag(QStringLiteral("demura"),
+                                 QStringLiteral("demura_enabled"), &demuraOk);
+    const bool rlut = findFlag(QStringLiteral("rlut"),
+                               QStringLiteral("rlut_enabled"), &rlutOk);
+    if (!demuraOk || !rlutOk) {
+        emit logMessage(QString(
+            "[Instance %1] WARNING RJ1_DEMURA_RLUT_STATE_QUERY_FAILED "
+            "operation=%2 serial=%3 reason=missing_or_invalid_state")
+                            .arg(instanceId).arg(operation, serial));
+        return;
+    }
+
+    emit logMessage(QString(
+        "[Instance %1] RJ1_DEMURA_RLUT_STATE operation=%2 serial=%3 "
+        "demura=%4 rlut=%5")
+                        .arg(instanceId).arg(operation, serial)
+                        .arg(demura ? QStringLiteral("true") : QStringLiteral("false"))
+                        .arg(rlut ? QStringLiteral("true") : QStringLiteral("false")));
 }
 
 QJsonObject PythonBridge::subprocessCall(int instanceId, const QString &cmd,

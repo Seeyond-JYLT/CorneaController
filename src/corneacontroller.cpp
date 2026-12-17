@@ -2,7 +2,11 @@
 #include "pythonbridge.h"
 
 #include <QDebug>
+#include <QThread>
+#include <QtConcurrent>
 #include <cmath>
+#include <limits>
+#include <mutex>
 
 CorneaController::CorneaController(PythonBridge *sharedBridge, QObject *parent)
     : QObject(parent)
@@ -24,9 +28,10 @@ CorneaController::CorneaController(PythonBridge *sharedBridge, QObject *parent)
     // the USB session has become unknown.
     QObject::connect(m_bridge, &PythonBridge::sessionStateChanged,
                      this, [this](const QString &serial, const QString &state,
-                                  quint64, const QString &error) {
+                                  quint64 generation, const QString &error) {
         if (serial.isEmpty() || serial != m_deviceSerial
-            || state == QStringLiteral("Ready")) {
+            || state == QStringLiteral("Ready")
+            || generation != m_bridge->workerGeneration(m_instanceId)) {
             return;
         }
         m_powerState = PowerState::Unknown;
@@ -78,6 +83,444 @@ void CorneaController::setLastError(const QString &error)
     m_lastError = error;
 }
 
+CorneaController::TemperatureHealth CorneaController::temperatureHealth() const
+{
+    QMutexLocker lock(&m_temperatureMutex);
+    return m_temperatureHealth;
+}
+
+QString CorneaController::temperatureHealthName() const
+{
+    switch (temperatureHealth()) {
+    case TemperatureHealth::Valid:   return QStringLiteral("Valid");
+    case TemperatureHealth::Suspect: return QStringLiteral("Suspect");
+    case TemperatureHealth::Invalid: return QStringLiteral("Invalid");
+    case TemperatureHealth::Unknown: return QStringLiteral("Unknown");
+    }
+    return QStringLiteral("Unknown");
+}
+
+double CorneaController::observedTemperature() const
+{
+    QMutexLocker lock(&m_temperatureMutex);
+    return m_observedTemperature;
+}
+
+double CorneaController::lastValidTemperature() const
+{
+    QMutexLocker lock(&m_temperatureMutex);
+    return m_lastValidTemperature;
+}
+
+qint64 CorneaController::observedTemperatureAgeMs() const
+{
+    QMutexLocker lock(&m_temperatureMutex);
+    return m_observedTemperatureAtMs < 0
+        ? -1 : qMax<qint64>(0, m_cacheClock.elapsed() - m_observedTemperatureAtMs);
+}
+
+qint64 CorneaController::lastValidTemperatureAgeMs() const
+{
+    QMutexLocker lock(&m_temperatureMutex);
+    return m_lastValidTemperatureAtMs < 0
+        ? -1 : qMax<qint64>(0, m_cacheClock.elapsed() - m_lastValidTemperatureAtMs);
+}
+
+int CorneaController::temperatureInvalidCount() const
+{
+    QMutexLocker lock(&m_temperatureMutex);
+    return m_temperatureInvalidCount;
+}
+
+quint64 CorneaController::temperatureGeneration() const
+{
+    QMutexLocker lock(&m_temperatureMutex);
+    return m_temperatureGeneration;
+}
+
+quint64 CorneaController::automaticOffGeneration() const
+{
+    return temperatureAutoOffGeneration();
+}
+
+quint64 CorneaController::temperatureAutoOffGeneration() const
+{
+    QMutexLocker lock(&m_temperatureMutex);
+    return m_temperatureAutoOffGeneration;
+}
+
+QVariantMap CorneaController::temperatureStatus() const
+{
+    QMutexLocker lock(&m_temperatureMutex);
+    const qint64 now = m_cacheClock.elapsed();
+    QString health;
+    switch (m_temperatureHealth) {
+    case TemperatureHealth::Valid:   health = QStringLiteral("Valid"); break;
+    case TemperatureHealth::Suspect: health = QStringLiteral("Suspect"); break;
+    case TemperatureHealth::Invalid: health = QStringLiteral("Invalid"); break;
+    case TemperatureHealth::Unknown: health = QStringLiteral("Unknown"); break;
+    }
+    QVariantMap status;
+    status[QStringLiteral("serial")] = m_deviceSerial;
+    status[QStringLiteral("temperatureHealth")] = health;
+    status[QStringLiteral("temperature_health")] = health;
+    status[QStringLiteral("temperature")] = m_observedTemperature;
+    status[QStringLiteral("temperatureAgeMs")] = m_observedTemperatureAtMs < 0
+        ? -1 : qMax<qint64>(0, now - m_observedTemperatureAtMs);
+    status[QStringLiteral("lastValidTemperature")] = m_lastValidTemperature;
+    status[QStringLiteral("lastValidAgeMs")] = m_lastValidTemperatureAtMs < 0
+        ? -1 : qMax<qint64>(0, now - m_lastValidTemperatureAtMs);
+    status[QStringLiteral("temperatureInvalidCount")] = m_temperatureInvalidCount;
+    status[QStringLiteral("temperatureGeneration")] = QVariant::fromValue(m_temperatureGeneration);
+    status[QStringLiteral("automaticOffGeneration")] =
+        QVariant::fromValue(m_temperatureAutoOffGeneration);
+    return status;
+}
+
+void CorneaController::setTemperatureNearZeroThreshold(double thresholdC)
+{
+    QMutexLocker lock(&m_temperatureMutex);
+    m_temperatureNearZeroThresholdC = qMax(0.0, thresholdC);
+}
+
+void CorneaController::setTemperatureConfirmationDelayMs(int delayMs)
+{
+    QMutexLocker lock(&m_temperatureMutex);
+    m_temperatureConfirmationDelayMs = qMax(1, delayMs);
+}
+
+void CorneaController::setTemperatureFreshnessMs(int freshnessMs)
+{
+    QMutexLocker lock(&m_temperatureMutex);
+    m_temperatureFreshnessMs = qMax<qint64>(1, freshnessMs);
+}
+
+bool CorneaController::isInvalidTemperature(double temperature) const
+{
+    QMutexLocker lock(&m_temperatureMutex);
+    return !std::isfinite(temperature)
+        || temperature <= -30.0
+        || std::abs(temperature) < m_temperatureNearZeroThresholdC;
+}
+
+QString CorneaController::temperatureFailure(const QString &errorCode,
+                                              const QString &operation,
+                                              const QString &requestId) const
+{
+    const QVariantMap status = temperatureStatus();
+    QString detail = QStringLiteral("%1: %2 serial=%3 temperature=%4 health=%5 "
+                                    "generation=%6 invalid_count=%7")
+        .arg(errorCode, operation, m_deviceSerial)
+        .arg(status.value(QStringLiteral("temperature")).toDouble(), 0, 'g', 12)
+        .arg(status.value(QStringLiteral("temperatureHealth")).toString())
+        .arg(status.value(QStringLiteral("temperatureGeneration")).toULongLong())
+        .arg(status.value(QStringLiteral("temperatureInvalidCount")).toInt());
+    if (!requestId.trimmed().isEmpty()) {
+        detail += QStringLiteral(" requestId=") + requestId;
+    }
+    return detail;
+}
+
+void CorneaController::resetTemperatureState(bool active, quint64 generation)
+{
+    {
+        QMutexLocker lock(&m_temperatureMutex);
+        m_temperatureActive = active;
+        m_temperatureGeneration = generation;
+        m_temperatureHealth = TemperatureHealth::Unknown;
+        m_observedTemperature = -999.0;
+        m_observedTemperatureAtMs = -1;
+        m_lastValidTemperature = -999.0;
+        m_lastValidTemperatureAtMs = -1;
+        m_temperatureInvalidCount = 0;
+        m_temperatureAutoOffGeneration = 0;
+        m_temperatureConfirmationActive = false;
+        m_temperatureAutoOffClaimed = false;
+        m_temperatureWait.wakeAll();
+    }
+    {
+        QMutexLocker lock(&m_tempCacheMutex);
+        m_cachedRj1Temp = -999.0;
+        m_lastValidRj1Temp = -999.0;
+        m_hasRj1TemperatureObservation = false;
+        m_lastRj1ReadMs = 0;
+    }
+}
+
+void CorneaController::setTemperatureInactiveAfterPowerOff()
+{
+    QMutexLocker lock(&m_temperatureMutex);
+    m_temperatureActive = false;
+    m_temperatureConfirmationActive = false;
+    m_temperatureWait.wakeAll();
+}
+
+void CorneaController::observeTemperature(double temperature,
+                                          bool confirmationSample)
+{
+    const quint64 workerGeneration = m_bridge->workerGeneration(m_instanceId);
+    const qint64 now = m_cacheClock.elapsed();
+    const bool invalid = isInvalidTemperature(temperature);
+    bool changed = false;
+    bool startConfirmation = false;
+    bool startAutomaticOff = false;
+    bool retainedValidSample = false;
+    TemperatureHealth health = TemperatureHealth::Unknown;
+    quint64 generation = 0;
+    QString serial;
+    int invalidCount = 0;
+
+    {
+        QMutexLocker lock(&m_temperatureMutex);
+        serial = m_deviceSerial;
+        generation = m_temperatureGeneration;
+        if (!m_temperatureActive || m_powerState != PowerState::On
+            || m_instanceId < 0) {
+            const QString message = QString(
+                "[Temperature] serial=%1 generation=%2 raw=%3 "
+                "diagnostic-only before active ready session")
+                .arg(serial).arg(generation).arg(temperature, 0, 'g', 12);
+            lock.unlock();
+            emit logMessage(message);
+            return;
+        }
+        if (generation == 0 || workerGeneration != generation) {
+            const QString message = QString(
+                "[Temperature] serial=%1 stale sample generation=%2 current=%3 "
+                "raw=%4 discarded")
+                .arg(serial).arg(workerGeneration).arg(generation)
+                .arg(temperature, 0, 'g', 12);
+            lock.unlock();
+            emit logMessage(message);
+            return;
+        }
+
+        m_observedTemperature = temperature;
+        m_observedTemperatureAtMs = now;
+        health = m_temperatureHealth;
+        if (!invalid) {
+            m_lastValidTemperature = temperature;
+            m_lastValidTemperatureAtMs = now;
+            if (health != TemperatureHealth::Invalid) {
+                changed = health != TemperatureHealth::Valid;
+                health = TemperatureHealth::Valid;
+                m_temperatureHealth = health;
+                m_temperatureInvalidCount = 0;
+                m_temperatureConfirmationActive = false;
+            } else if (confirmationSample) {
+                // An isolated valid sample never clears a latched fault.
+                retainedValidSample = true;
+            }
+            m_temperatureWait.wakeAll();
+        } else if (health != TemperatureHealth::Invalid) {
+            if (confirmationSample) {
+                m_temperatureHealth = TemperatureHealth::Invalid;
+                m_temperatureInvalidCount = qMax(2, m_temperatureInvalidCount + 1);
+                m_temperatureConfirmationActive = false;
+                changed = true;
+                if (!m_temperatureAutoOffClaimed
+                    || m_temperatureAutoOffGeneration != generation) {
+                    m_temperatureAutoOffClaimed = true;
+                    m_temperatureAutoOffGeneration = generation;
+                    startAutomaticOff = true;
+                }
+            } else if (!m_temperatureConfirmationActive) {
+                m_temperatureHealth = TemperatureHealth::Suspect;
+                m_temperatureInvalidCount = 1;
+                m_temperatureConfirmationActive = true;
+                changed = true;
+                startConfirmation = true;
+            }
+            health = m_temperatureHealth;
+            m_temperatureWait.wakeAll();
+        }
+        health = m_temperatureHealth;
+        invalidCount = m_temperatureInvalidCount;
+    }
+
+    if (retainedValidSample) {
+        emit logMessage(QString("[Temperature] serial=%1 generation=%2 "
+                                "raw=%3 valid sample retained while Invalid latch")
+                            .arg(serial).arg(generation)
+                            .arg(temperature, 0, 'g', 12));
+    }
+    emit logMessage(QString("[Temperature] serial=%1 generation=%2 raw=%3 "
+                            "health=%4 invalid_count=%5 confirmation=%6")
+                        .arg(serial).arg(generation)
+                        .arg(temperature, 0, 'g', 12)
+                        .arg(temperatureHealthName()).arg(invalidCount)
+                        .arg(confirmationSample ? QStringLiteral("true")
+                                                 : QStringLiteral("false")));
+    if (changed) {
+        emit temperatureHealthChanged(temperatureHealthName(), temperature, generation);
+    }
+    if (startConfirmation) {
+        startTemperatureConfirmation(generation);
+    }
+    if (startAutomaticOff) {
+        emit logMessage(QString("[Temperature] serial=%1 generation=%2 confirmed Invalid; "
+                                "automatic Power Off claimed")
+                            .arg(serial).arg(generation));
+        QtConcurrent::run([this, generation]() {
+            automaticTemperaturePowerOff(generation);
+        });
+    }
+}
+
+void CorneaController::startTemperatureConfirmation(quint64 generation)
+{
+    int delayMs = 0;
+    int instanceId = -1;
+    {
+        QMutexLocker lock(&m_temperatureMutex);
+        if (!m_temperatureActive || m_temperatureGeneration != generation
+            || !m_temperatureConfirmationActive) return;
+        delayMs = m_temperatureConfirmationDelayMs;
+        instanceId = m_instanceId;
+    }
+    QtConcurrent::run([this, generation, delayMs, instanceId]() {
+        QThread::msleep(static_cast<unsigned long>(delayMs));
+        {
+            QMutexLocker lock(&m_temperatureMutex);
+            if (!m_temperatureActive || m_temperatureGeneration != generation
+                || m_instanceId != instanceId || !m_temperatureConfirmationActive) {
+                return;
+            }
+        }
+        const double temperature = m_bridge->getLeaTemperature(instanceId);
+        const qint64 now = m_cacheClock.elapsed();
+        {
+            QMutexLocker lock(&m_tempCacheMutex);
+            m_cachedRj1Temp = temperature;
+            m_hasRj1TemperatureObservation = true;
+            m_lastRj1ReadMs = now;
+            if (std::isfinite(temperature) && temperature > -30.0) {
+                m_lastValidRj1Temp = temperature;
+            }
+        }
+        observeTemperature(temperature, true);
+    });
+}
+
+bool CorneaController::readFreshTemperature(double *temperature, int commandDeadlineMs)
+{
+    if (!temperature || !isConnected()) return false;
+    const double value = commandDeadlineMs > 0
+        ? m_bridge->getLeaTemperatureWithDeadline(m_instanceId, commandDeadlineMs)
+        : m_bridge->getLeaTemperature(m_instanceId);
+    const qint64 now = m_cacheClock.elapsed();
+    {
+        QMutexLocker lock(&m_tempCacheMutex);
+        m_cachedRj1Temp = value;
+        m_hasRj1TemperatureObservation = true;
+        m_lastRj1ReadMs = now;
+        if (std::isfinite(value) && value > -30.0) {
+            m_lastValidRj1Temp = value;
+        }
+    }
+    *temperature = value;
+    observeTemperature(value);
+    return true;
+}
+
+bool CorneaController::ensureTemperatureSafe(const QString &operation,
+                                              int commandDeadlineMs,
+                                              const QString &requestId)
+{
+    if (!isConnected() || !isPoweredOn()) return true;
+    const int configuredDeadline = commandDeadlineMs > 0
+        ? commandDeadlineMs : m_bridge->powerDeadlineMs();
+    QElapsedTimer deadline;
+    deadline.start();
+    const auto rejectTemperatureCommand =
+        [this, &operation, &requestId](const QString &errorCode,
+                                       const QString &detail,
+                                       bool held) -> bool {
+        const QVariantMap status = temperatureStatus();
+        emit logMessage(QString("[Temperature] serial=%1 generation=%2 %3 operation=%4 "
+                                "error=%5 requestId=%6")
+                            .arg(m_deviceSerial)
+                            .arg(status.value(QStringLiteral("temperatureGeneration"))
+                                     .toULongLong())
+                            .arg(held ? QStringLiteral("held/rejected")
+                                      : QStringLiteral("rejected"))
+                            .arg(operation, errorCode, requestId));
+        setLastError(detail);
+        emit errorOccurred(detail);
+        return false;
+    };
+
+    for (;;) {
+        bool needFreshRead = false;
+        int waitMs = 0;
+        {
+            QMutexLocker lock(&m_temperatureMutex);
+            const qint64 now = m_cacheClock.elapsed();
+            const qint64 age = m_lastValidTemperatureAtMs < 0
+                ? std::numeric_limits<qint64>::max()
+                : now - m_lastValidTemperatureAtMs;
+            if (!m_temperatureActive) return true;
+            if (m_temperatureHealth == TemperatureHealth::Invalid) {
+                lock.unlock();
+                const QString detail = temperatureFailure(
+                    QStringLiteral("TEMPERATURE_INVALID"), operation, requestId);
+                return rejectTemperatureCommand(QStringLiteral("TEMPERATURE_INVALID"),
+                                                detail, false);
+            }
+            if (m_temperatureHealth == TemperatureHealth::Valid
+                && age <= m_temperatureFreshnessMs) {
+                return true;
+            }
+            if (m_temperatureHealth == TemperatureHealth::Suspect
+                && m_temperatureConfirmationActive) {
+                waitMs = qMax(0, configuredDeadline - int(deadline.elapsed()));
+                if (waitMs > 0) {
+                    m_temperatureWait.wait(&m_temperatureMutex, waitMs);
+                    continue;
+                }
+                lock.unlock();
+                const QString detail = temperatureFailure(
+                    QStringLiteral("TEMPERATURE_CHECK_PENDING"), operation, requestId);
+                return rejectTemperatureCommand(
+                    QStringLiteral("TEMPERATURE_CHECK_PENDING"), detail, true);
+            }
+            needFreshRead = true;
+        }
+        if (!needFreshRead) continue;
+        const int remainingMs = configuredDeadline - int(deadline.elapsed());
+        if (remainingMs <= 0) {
+            const QString detail = temperatureFailure(
+                QStringLiteral("TEMPERATURE_CHECK_PENDING"), operation, requestId);
+            return rejectTemperatureCommand(
+                QStringLiteral("TEMPERATURE_CHECK_PENDING"), detail, true);
+        }
+        double temperature = -999.0;
+        if (!readFreshTemperature(&temperature, remainingMs)) {
+            const QString detail = temperatureFailure(
+                QStringLiteral("TEMPERATURE_CHECK_PENDING"), operation, requestId);
+            return rejectTemperatureCommand(
+                QStringLiteral("TEMPERATURE_CHECK_PENDING"), detail, true);
+        }
+    }
+}
+
+void CorneaController::automaticTemperaturePowerOff(quint64 generation)
+{
+    {
+        QMutexLocker lock(&m_temperatureMutex);
+        if (m_temperatureGeneration != generation
+            || m_temperatureHealth != TemperatureHealth::Invalid) return;
+    }
+    const bool success = powerOff();
+    const QString detail = lastError();
+    emit logMessage(QString("[Temperature] serial=%1 generation=%2 automatic Power Off "
+                            "hardware_result=%3 deviceState=%4 error=%5")
+                        .arg(m_deviceSerial).arg(generation)
+                        .arg(success ? QStringLiteral("verified_off")
+                                     : QStringLiteral("failed"))
+                        .arg(deviceState()).arg(detail));
+}
+
 bool CorneaController::failWithError(const QString &error)
 {
     const QString detail = error.trimmed().isEmpty()
@@ -108,6 +551,7 @@ bool CorneaController::connect(int deviceIndex, const QString &hardwareVariant,
         m_currentBrightness = m_bridge->getBrightness(instanceId);
         m_poweredOn = true;
         m_powerState = PowerState::On;
+        resetTemperatureState(true, m_bridge->workerGeneration(instanceId));
         setLastError(QString());
 
         emit connected();
@@ -126,6 +570,10 @@ bool CorneaController::connect(int deviceIndex, const QString &hardwareVariant,
         // background timer fires. Failure is non-fatal — cache stays -999,
         // same as previously. Cost: ~50–200 ms on the powerOn path.
         getRj1Temperature();
+        if (!ensureTemperatureSafe(QStringLiteral("PowerOn"),
+                                    m_bridge->powerDeadlineMs())) {
+            return false;
+        }
         return true;
     }
 
@@ -151,6 +599,7 @@ bool CorneaController::preInit(int deviceIndex, const QString &hardwareVariant,
         }
         m_poweredOn = false; // FTDI ready but not powered on
         m_powerState = PowerState::Off;
+        resetTemperatureState(false, m_bridge->workerGeneration(instanceId));
         setLastError(QString());
 
         emit logMessage(QString("Pre-init OK: %1 (FTDI ready)").arg(getDeviceLabel()));
@@ -164,6 +613,7 @@ void CorneaController::disconnect()
 {
     if (m_instanceId >= 0) {
         stopTemperaturePolling();
+        resetTemperatureState(false, 0);
         m_bridge->destroyDeviceInstance(m_instanceId);
 
         QString label = getDeviceLabel();
@@ -212,22 +662,108 @@ QString CorneaController::getDeviceLabel() const
     return QString("Index %1: %2").arg(m_deviceIndex).arg(m_deviceSerial);
 }
 
+bool CorneaController::attachArgo(int deviceIndex, const QString &variant, const QString &serial)
+{
+    QString error;
+    const int instanceId = m_bridge->createDeviceInstance(deviceIndex, variant, serial, &error, true);
+    if (instanceId < 0) return failWithError(error);
+
+    m_instanceId = instanceId;
+    m_deviceIndex = deviceIndex;
+    m_deviceSerial = serial;
+    m_argoVariant = variant;
+    return true;
+}
+
+bool CorneaController::powerOnArgo(int deviceIndex, const QString &variant, const QString &serial)
+{
+    if (!m_argoPowerMutex.tryLock()) {
+        return failWithError(QStringLiteral("RECOVERY_IN_PROGRESS: Argo power operation in progress"));
+    }
+    const std::unique_lock<QMutex> lock(m_argoPowerMutex, std::adopt_lock);
+    if (isConnected() && isPoweredOn()) {
+        if (variant != m_argoVariant) {
+            return failWithError(QStringLiteral("HARDWARE_VARIANT_MISMATCH: power off before changing variant"));
+        }
+        return ensureTemperatureSafe(QStringLiteral("PowerOn"), m_bridge->powerDeadlineMs());
+    }
+    if (m_argoPowerPending || m_instanceId >= 0) {
+        return failWithError(QStringLiteral("DUT_REMOVAL_UNCONFIRMED: verify powerOff before powering on again"));
+    }
+    m_argoPowerPending = true;
+    if (!attachArgo(deviceIndex, variant, serial)) {
+        m_argoPowerPending = false;
+        return false;
+    }
+
+    // A new driver handle has not yet initialized a DUT. Keep it available
+    // for explicit powerOff even if power sequencing or UCID reading fails.
+    m_powerState = PowerState::Off;
+    if (!powerOn()) {
+        if (m_powerState == PowerState::Off) markPowerStateUnknown(lastError());
+        return false;
+    }
+    emit connected();
+    return true;
+}
+
+bool CorneaController::argoPowerOff(int deviceIndex, const QString &variant, const QString &serial)
+{
+    if (!m_argoPowerMutex.tryLock()) {
+        return failWithError(QStringLiteral("RECOVERY_IN_PROGRESS: Argo power operation in progress"));
+    }
+    const std::unique_lock<QMutex> lock(m_argoPowerMutex, std::adopt_lock);
+    m_argoPowerPending = true;
+    if (!isConnected() || m_bridge->sessionStateForSerial(serial) != PythonBridge::SessionState::Ready) {
+        const QString attachedVariant = m_argoVariant.isEmpty() ? variant : m_argoVariant;
+        disconnect();
+        if (!attachArgo(deviceIndex, attachedVariant, serial)) {
+            const QString error = lastError();
+            markPowerStateUnknown(error);
+            return false;
+        }
+    }
+    if (!powerOff()) return false;
+
+    disconnect();
+    m_argoPowerPending = false;
+    return true;
+}
+
 bool CorneaController::powerOn()
 {
     if (!isConnected()) {
         return failWithError(QStringLiteral("Power on failed: device not connected"));
     }
 
+    const bool verifiedPowerCycle = m_powerState == PowerState::Off;
+    const TemperatureHealth health = temperatureHealth();
+    if (!verifiedPowerCycle && health == TemperatureHealth::Invalid) {
+        const QString detail = temperatureFailure(
+            QStringLiteral("TEMPERATURE_INVALID"), QStringLiteral("PowerOn"));
+        return failWithError(detail);
+    }
+    if (!verifiedPowerCycle
+        && !ensureTemperatureSafe(QStringLiteral("PowerOn"),
+                                  m_bridge->powerDeadlineMs())) {
+        return false;
+    }
+
     QString commandError;
     if (m_bridge->systemPowerOn(m_instanceId, &commandError)) {
         m_poweredOn = true;
         m_powerState = PowerState::On;
+        resetTemperatureState(true, m_bridge->workerGeneration(m_instanceId));
         setLastError(QString());
-        emit powerStateChanged(true);
+        if (!m_argoPowerPending) emit powerStateChanged(true);
         emit deviceStateChanged(QStringLiteral("on"));
         emit logMessage("Power ON");
         // Pre-warm temperature cache on the reuse path too — see connect().
         getRj1Temperature();
+        if (!ensureTemperatureSafe(QStringLiteral("PowerOn"),
+                                    m_bridge->powerDeadlineMs())) {
+            return false;
+        }
         return true;
     }
 
@@ -236,6 +772,7 @@ bool CorneaController::powerOn()
         || commandError.contains(QStringLiteral("RECOVERY_"))) {
         m_poweredOn = false;
         m_powerState = PowerState::Unknown;
+        setTemperatureInactiveAfterPowerOff();
         emit deviceStateChanged(QStringLiteral("unknown"));
     }
     return failWithError(commandError.isEmpty()
@@ -246,12 +783,14 @@ bool CorneaController::powerOn()
 bool CorneaController::powerOff()
 {
     if (!isConnected()) {
+        markPowerStateUnknown(QStringLiteral("Power off failed: device disconnected"));
         return failWithError(QStringLiteral("Power off failed: device not connected"));
     }
 
     if (m_bridge->systemPowerOff(m_instanceId)) {
         m_poweredOn = false;
         m_powerState = PowerState::Off;
+        setTemperatureInactiveAfterPowerOff();
         setLastError(QString());
         emit powerStateChanged(false);
         emit deviceStateChanged(QStringLiteral("off"));
@@ -260,13 +799,15 @@ bool CorneaController::powerOff()
     }
 
     const QString bridgeError = m_bridge->getLastError(m_instanceId);
-    if (bridgeError.contains(QStringLiteral("COMMAND_TIMEOUT"))
-        || bridgeError.contains(QStringLiteral("USB_TRANSPORT_LOST"))
-        || bridgeError.contains(QStringLiteral("RECOVERY_"))) {
-        m_poweredOn = false;
-        m_powerState = PowerState::Unknown;
-        emit deviceStateChanged(QStringLiteral("unknown"));
-    }
+    // Any failed or indeterminate hardware power-down must be Unknown.  A
+    // NACK may not carry a transport/recovery code, but it still cannot prove
+    // that the rails reached Off; never let disconnect cleanup turn it into a
+    // successful Off result.
+    m_poweredOn = false;
+    m_powerState = PowerState::Unknown;
+    setTemperatureInactiveAfterPowerOff();
+    emit deviceStateChanged(QStringLiteral("unknown"));
+    emit powerStateChanged(false);
     return failWithError(bridgeError.isEmpty()
         ? QStringLiteral("Power off failed")
         : bridgeError);
@@ -300,10 +841,9 @@ bool CorneaController::requirePoweredOn(const QString &operation)
 bool CorneaController::setBrightness(double level)
 {
     if (!requirePoweredOn("setBrightness")) return false;
+    if (!ensureTemperatureSafe(QStringLiteral("setBrightness"))) return false;
 
-    // Clamp to valid range
     level = qBound(0.0, level, 1.0);
-
     QString commandError;
     if (m_bridge->setBrightness(m_instanceId, level, &commandError)) {
         setLastError(QString());
@@ -319,7 +859,10 @@ bool CorneaController::setBrightness(double level)
 
 bool CorneaController::setBrightness(double level, int commandDeadlineMs)
 {
+    if (commandDeadlineMs <= 0) return setBrightness(level);
     if (!requirePoweredOn("setBrightness")) return false;
+    if (!ensureTemperatureSafe(QStringLiteral("setBrightness"),
+                               commandDeadlineMs)) return false;
 
     // Clamp to valid range
     level = qBound(0.0, level, 1.0);
@@ -401,6 +944,8 @@ bool CorneaController::getYFlip()
 bool CorneaController::sendImage(const QImage &image)
 {
     if (!requirePoweredOn("sendImage")) return false;
+    if (!ensureTemperatureSafe(QStringLiteral("sendImage"),
+                               m_bridge->powerDeadlineMs())) return false;
 
     QString commandError;
     bool success = m_bridge->writeFrame(m_instanceId, image, &commandError);
@@ -417,6 +962,8 @@ bool CorneaController::sendImage(const QImage &image)
 bool CorneaController::sendImageFile(const QString &filePath)
 {
     if (!requirePoweredOn("sendImageFile")) return false;
+    if (!ensureTemperatureSafe(QStringLiteral("sendImage"),
+                               m_bridge->powerDeadlineMs())) return false;
 
     bool success = m_bridge->writeFrameFromPath(m_instanceId, filePath);
     emit imageSent(success);
@@ -459,13 +1006,16 @@ double CorneaController::getRj1Temperature()
     }
 
     double temp = m_bridge->getLeaTemperature(m_instanceId);
-    QMutexLocker lock(&m_tempCacheMutex);
-    m_cachedRj1Temp = temp;
-    m_hasRj1TemperatureObservation = true;
-    m_lastRj1ReadMs = now;
-    if (std::isfinite(temp) && temp > -30.0) {
-        m_lastValidRj1Temp = temp;
+    {
+        QMutexLocker lock(&m_tempCacheMutex);
+        m_cachedRj1Temp = temp;
+        m_hasRj1TemperatureObservation = true;
+        m_lastRj1ReadMs = now;
+        if (std::isfinite(temp) && temp > -30.0) {
+            m_lastValidRj1Temp = temp;
+        }
     }
+    observeTemperature(temp);
     return temp;
 }
 
@@ -495,6 +1045,19 @@ QVariantMap CorneaController::getPowerMeasurements()
         QVariantMap v;
         v["vsys_power_mw"] = -999.0;
         v["vddio_power_mw"] = -999.0;
+        return v;
+    }
+    if (!ensureTemperatureSafe(QStringLiteral("getPower"),
+                               m_bridge->powerDeadlineMs())) {
+        QVariantMap v;
+        v["vsys_power_mw"] = -999.0;
+        v["vddio_power_mw"] = -999.0;
+        v["power_error"] = lastError();
+        const QVariantMap temperature = temperatureStatus();
+        v["temperature_error"] = lastError();
+        v["temperatureHealth"] = temperature.value("temperatureHealth");
+        v["temperature"] = temperature.value("temperature");
+        v["temperatureAgeMs"] = temperature.value("temperatureAgeMs");
         return v;
     }
     return m_bridge->getPowerMeasurements(m_instanceId);

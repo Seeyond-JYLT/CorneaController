@@ -211,7 +211,21 @@ bool CorneaWidget::initializePythonBridge()
     appendLog("Application started");
     appendLog("Initializing Python bridge...");
 
-    const PythonConfig &py = m_config.python();
+    PythonConfig py = m_config.python();
+    // Resolve paths at runtime so the saved station configuration stays portable.
+    const QDir configDirectory = QFileInfo(m_config.configPath()).absoluteDir();
+    const auto resolvePath = [&configDirectory](const QString &path) {
+        return path.isEmpty() || QDir::isAbsolutePath(path)
+            ? path : QDir::cleanPath(configDirectory.absoluteFilePath(path));
+    };
+    py.venvPath = resolvePath(py.venvPath);
+    py.pythonHome = resolvePath(py.pythonHome);
+    py.calPath = resolvePath(py.calPath);
+    py.defectMapOutputRoot = resolvePath(py.defectMapOutputRoot);
+    py.workerScriptPath = resolvePath(py.workerScriptPath);
+    py.subprocessPythonExe = resolvePath(py.subprocessPythonExe);
+    for (QString &path : py.dllPaths) path = resolvePath(path);
+
     if (py.venvPath.isEmpty()) {
         appendLog("Error: venv_path not configured");
         return false;
@@ -555,12 +569,17 @@ static QString classifyWidgetApiError(const QString &detail)
              QStringLiteral("COMMAND_TIMEOUT"),
              QStringLiteral("RECOVERY_IN_PROGRESS"),
              QStringLiteral("RECOVERY_FAILED"),
+             QStringLiteral("TEMPERATURE_CHECK_PENDING"),
+             QStringLiteral("TEMPERATURE_INVALID"),
              QStringLiteral("USB_TRANSPORT_LOST"),
              QStringLiteral("USB_BUSY_TIMEOUT"),
              QStringLiteral("SERIAL_NOT_FOUND"),
              QStringLiteral("SERIAL_MISMATCH"),
              QStringLiteral("BRIGHTNESS_SET_FAILED"),
              QStringLiteral("IMAGE_TRANSFER_FAILED"),
+             QStringLiteral("DUT_REMOVAL_UNCONFIRMED"),
+             QStringLiteral("DUT_FAULT_LATCHED"),
+             QStringLiteral("HARDWARE_VARIANT_MISMATCH"),
              QStringLiteral("UCID"),
              QStringLiteral("CALIBRATION") }) {
         if (upper.contains(code)) return code;
@@ -575,10 +594,21 @@ static ApiResult widgetApiFailure(const QString &detail,
 {
     const QString error = detail.trimmed().isEmpty()
         ? QStringLiteral("Device command failed") : detail;
-    return ApiResult::fail(error, classifyWidgetApiError(error), requestId,
-                           timeoutMs,
-                           controller ? controller->deviceState()
-                                      : QStringLiteral("unknown"));
+    ApiResult result = ApiResult::fail(error, classifyWidgetApiError(error), requestId,
+                                       timeoutMs,
+                                       controller ? controller->deviceState()
+                                                  : QStringLiteral("unknown"));
+    if (controller) {
+        const QVariantMap status = controller->temperatureStatus();
+        result.serial = controller->getDeviceSerial();
+        result.temperatureHealth = status.value(QStringLiteral("temperatureHealth"))
+                                       .toString();
+        result.temperature = status.value(QStringLiteral("temperature"), -999.0)
+                                .toDouble();
+        result.temperatureAgeMs = status.value(QStringLiteral("temperatureAgeMs"), -1)
+                                      .toLongLong();
+    }
+    return result;
 }
 
 ApiResult CorneaWidget::powerOnBySerialEx(const QString &serial,
@@ -591,6 +621,28 @@ ApiResult CorneaWidget::powerOnBySerialEx(const QString &serial,
                                 requestId, nullptr);
     }
     CorneaController *ctrl = panel->controller();
+    if (panel->isArgo()) {
+        const QString selectedVariant = variant.trimmed();
+        if (selectedVariant.isEmpty()) {
+            return widgetApiFailure(QStringLiteral("Argo powerOn requires a DUT variant"),
+                                    requestId, ctrl);
+        }
+        if (!ctrl->powerOnArgo(panel->deviceIndex(), selectedVariant, serial)) {
+            return widgetApiFailure(ctrl->lastError(), requestId, ctrl,
+                                    m_pythonBridge->powerDeadlineMs());
+        }
+        panel->setCurrentVariant(selectedVariant);
+        QMetaObject::invokeMethod(panel, [panel, selectedVariant]() {
+            panel->setVariant(selectedVariant);
+        }, Qt::QueuedConnection);
+        ApiResult result = ApiResult::ok(requestId);
+        result.deviceState = ctrl->deviceState();
+        result.serial = serial;
+        result.temperatureHealth = ctrl->temperatureHealthName();
+        result.temperature = ctrl->observedTemperature();
+        result.temperatureAgeMs = ctrl->observedTemperatureAgeMs();
+        return result;
+    }
     const PythonBridge::SessionState session =
         m_pythonBridge->sessionStateForSerial(serial);
     if (ctrl->isConnected() && session != PythonBridge::SessionState::Ready) {
@@ -605,8 +657,18 @@ ApiResult CorneaWidget::powerOnBySerialEx(const QString &serial,
             ctrl->deviceState());
     }
     if (ctrl->isConnected() && ctrl->isPoweredOn()) {
+        if (!ctrl->ensureTemperatureSafe(QStringLiteral("PowerOn"),
+                                          m_pythonBridge->powerDeadlineMs(),
+                                          requestId)) {
+            return widgetApiFailure(ctrl->lastError(), requestId, ctrl,
+                                    m_pythonBridge->powerDeadlineMs());
+        }
         ApiResult result = ApiResult::ok(requestId);
         result.deviceState = ctrl->deviceState();
+        result.serial = serial;
+        result.temperatureHealth = ctrl->temperatureHealthName();
+        result.temperature = ctrl->observedTemperature();
+        result.temperatureAgeMs = ctrl->observedTemperatureAgeMs();
         return result;
     }
 
@@ -640,13 +702,28 @@ ApiResult CorneaWidget::powerOnBySerialEx(const QString &serial,
     }
     ApiResult result = ApiResult::ok(requestId);
     result.deviceState = ctrl->deviceState();
+    result.serial = serial;
+    result.temperatureHealth = ctrl->temperatureHealthName();
+    result.temperature = ctrl->observedTemperature();
+    result.temperatureAgeMs = ctrl->observedTemperatureAgeMs();
     return result;
 }
 
 ApiResult CorneaWidget::powerOffBySerialEx(const QString &serial,
                                             const QString &requestId)
 {
-    CorneaController *ctrl = getControllerBySerial(serial);
+    DeviceControlPanel *panel = getPanelBySerial(serial);
+    CorneaController *ctrl = panel ? panel->controller() : nullptr;
+    if (panel && panel->isArgo()) {
+        if (!ctrl->argoPowerOff(panel->deviceIndex(), panel->currentVariant(), serial)) {
+            return widgetApiFailure(ctrl->lastError(), requestId, ctrl,
+                                    m_pythonBridge->powerDeadlineMs());
+        }
+        ApiResult result = ApiResult::ok(requestId);
+        result.deviceState = ctrl->deviceState();
+        result.serial = serial;
+        return result;
+    }
     if (!ctrl) {
         return widgetApiFailure(QString("Device not found: %1").arg(serial),
                                 requestId, nullptr);
@@ -682,6 +759,10 @@ ApiResult CorneaWidget::powerOffBySerialEx(const QString &serial,
     ctrl->disconnect();
     ApiResult result = ApiResult::ok(requestId);
     result.deviceState = ctrl->deviceState();
+    result.serial = serial;
+    result.temperatureHealth = ctrl->temperatureHealthName();
+    result.temperature = ctrl->observedTemperature();
+    result.temperatureAgeMs = ctrl->observedTemperatureAgeMs();
     return result;
 }
 
@@ -692,8 +773,14 @@ bool CorneaWidget::powerOnBySerial(const QString &serial)
 
     CorneaController *ctrl = panel->controller();
 
-    // Already connected and powered on: nothing to do.
-    if (ctrl->isConnected() && ctrl->isPoweredOn()) return true;
+    if (panel->isArgo()) return powerOnBySerialEx(serial, panel->currentVariant(), {}).success;
+
+    // Already connected and powered on: this idempotent request still passes
+    // the temperature admission guard before reporting success.
+    if (ctrl->isConnected() && ctrl->isPoweredOn()) {
+        return ctrl->ensureTemperatureSafe(QStringLiteral("PowerOn"),
+                                           m_pythonBridge->powerDeadlineMs());
+    }
 
     if (ctrl->isConnected()) {
         appendLog(QString("[PowerOn] %1 - destroying previous instance, fresh connect").arg(serial));
@@ -706,6 +793,8 @@ bool CorneaWidget::powerOnBySerial(const QString &serial, const QString &variant
 {
     DeviceControlPanel *panel = getPanelBySerial(serial);
     if (!panel) return false;
+
+    if (panel->isArgo()) return powerOnBySerialEx(serial, variant, {}).success;
 
     // Compare before updating the cache. If a previous instance is still
     // connected with a different variant, rebuild it before the next power-on.
@@ -720,7 +809,10 @@ bool CorneaWidget::powerOnBySerial(const QString &serial, const QString &variant
 
     CorneaController *ctrl = panel->controller();
 
-    if (ctrl->isConnected() && ctrl->isPoweredOn()) return true;
+    if (ctrl->isConnected() && ctrl->isPoweredOn()) {
+        return ctrl->ensureTemperatureSafe(QStringLiteral("PowerOn"),
+                                           m_pythonBridge->powerDeadlineMs());
+    }
 
     // Normal production power-off disconnects the instance between DUTs.
     // This branch only handles an already-connected controller state.
@@ -737,11 +829,18 @@ bool CorneaWidget::powerOnBySerial(const QString &serial, const QString &variant
 
 bool CorneaWidget::powerOffBySerial(const QString &serial)
 {
+    DeviceControlPanel *panel = getPanelBySerial(serial);
+    if (panel && panel->isArgo()) return powerOffBySerialEx(serial, {}).success;
     CorneaController *ctrl = getControllerBySerial(serial);
     if (!ctrl || !ctrl->isConnected()) return true;
 
-    // Production changes panel/LEA frequently. Destroy the instance on
-    // power-off and let the next power-on bind a fresh one by serial.
+    // Verify the hardware transition before destroying the serial-bound
+    // instance. Disconnect cleanup is not evidence that rails reached Off.
+    CorneaController *controller = ctrl;
+    if (!controller->powerOff()) return false;
+
+    // Production changes panel/LEA frequently. Destroy the verified-off
+    // instance and let the next power-on bind a fresh one by serial.
     ctrl->disconnect();
     return !ctrl->isConnected();
 }
@@ -845,6 +944,10 @@ ApiResult CorneaWidget::sendImageBySerialEx(const QString &serial, const QImage 
     if (ctrl->sendImage(image)) {
         ApiResult result = ApiResult::ok();
         result.deviceState = ctrl->deviceState();
+        result.serial = serial;
+        result.temperatureHealth = ctrl->temperatureHealthName();
+        result.temperature = ctrl->observedTemperature();
+        result.temperatureAgeMs = ctrl->observedTemperatureAgeMs();
         return result;
     }
     const QString detail = ctrl->lastError();
@@ -905,7 +1008,13 @@ ApiResult CorneaWidget::setBrightnessBySerialEx(const QString &serial, double le
             }
         }
     }
-    return ApiResult::ok();
+    ApiResult result = ApiResult::ok();
+    result.serial = serial;
+    result.deviceState = ctrl->deviceState();
+    result.temperatureHealth = ctrl->temperatureHealthName();
+    result.temperature = ctrl->observedTemperature();
+    result.temperatureAgeMs = ctrl->observedTemperatureAgeMs();
+    return result;
 }
 
 bool CorneaWidget::isConnectedBySerial(const QString &serial) const
@@ -945,6 +1054,7 @@ QVariantMap CorneaWidget::getPowerBySerial(const QString &serial) const
         QVariantMap v;
         v["vsys_power_mw"] = -999.0;
         v["vddio_power_mw"] = -999.0;
+        v["power_error"] = "device not found or not connected";
         return v;
     }
     return ctrl->getPowerMeasurements();
@@ -967,6 +1077,18 @@ QString CorneaWidget::deviceStateBySerial(const QString &serial) const
 {
     CorneaController *ctrl = getControllerBySerial(serial);
     return ctrl ? ctrl->deviceState() : QStringLiteral("unknown");
+}
+
+QString CorneaWidget::temperatureHealthBySerial(const QString &serial) const
+{
+    CorneaController *ctrl = getControllerBySerial(serial);
+    return ctrl ? ctrl->temperatureHealthName() : QStringLiteral("Unknown");
+}
+
+QVariantMap CorneaWidget::temperatureStatusBySerial(const QString &serial) const
+{
+    CorneaController *ctrl = getControllerBySerial(serial);
+    return ctrl ? ctrl->temperatureStatus() : QVariantMap();
 }
 
 QString CorneaWidget::sessionStateBySerial(const QString &serial) const
@@ -1178,8 +1300,9 @@ void CorneaWidget::applyDeviceList(const QList<DeviceInfo> &devices)
     // Build a map of active (powered on) panels by serial — these must survive refresh
     QMap<QString, DeviceControlPanel*> activePanels;
     for (DeviceControlPanel *panel : m_devicePanels) {
-        if (panel && panel->isConnected() && panel->isPoweredOn()) {
-            QString serial = panel->controller()->getDeviceSerial();
+        if (panel && ((panel->isConnected() && panel->isPoweredOn())
+                      || (panel->isArgo() && panel->controller()->argoPowerPending()))) {
+            QString serial = panel->deviceSerial();
             activePanels[serial] = panel;
             appendLog(QString("Keeping %1 alive during refresh (powered on)").arg(panel->panelLabel()));
         }
@@ -1258,13 +1381,18 @@ void CorneaWidget::applyDeviceList(const QList<DeviceInfo> &devices)
 
     // Clean up any active panels whose serial no longer exists in device list
     for (DeviceControlPanel *orphan : activePanels.values()) {
+        if (orphan->isArgo()) {
+            ui->tabDevices->addTab(orphan, orphan->deviceSerial());
+            m_devicePanels.append(orphan);
+            continue;
+        }
         appendLog(QString("Active panel no longer detected, disconnecting: %1").arg(orphan->panelLabel()));
         orphan->powerOffDirect();
         delete orphan;
     }
 
     // If no devices found, show a placeholder tab
-    if (devices.isEmpty()) {
+    if (m_devicePanels.isEmpty()) {
         QLabel *placeholder = new QLabel("No devices detected.\nClick 'Refresh Devices' after connecting a device.");
         placeholder->setAlignment(Qt::AlignCenter);
         placeholder->setStyleSheet("color: #666; font-size: 12pt;");

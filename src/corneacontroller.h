@@ -7,6 +7,9 @@
 #include <QTimer>
 #include <QMutex>
 #include <QElapsedTimer>
+#include <QWaitCondition>
+#include <QVariantMap>
+#include <atomic>
 #include <memory>
 
 class PythonBridge;
@@ -16,6 +19,17 @@ class CorneaController : public QObject
     Q_OBJECT
 
 public:
+    enum class TemperatureHealth {
+        Unknown,
+        Valid,
+        Suspect,
+        Invalid,
+    };
+
+    static constexpr double TEMPERATURE_NEAR_ZERO_THRESHOLD_C = 0.1;
+    static constexpr int TEMPERATURE_CONFIRMATION_DELAY_MS = 300;
+    static constexpr qint64 TEMPERATURE_FRESHNESS_MS = 1000;
+
     enum class PowerState {
         Off,
         On,
@@ -43,12 +57,36 @@ public:
     // Power control
     bool powerOn();
     bool powerOff();
+    bool powerOnArgo(int deviceIndex, const QString &variant, const QString &serial);
+    bool argoPowerOff(int deviceIndex, const QString &variant, const QString &serial);
+    bool argoPowerPending() const { return m_argoPowerPending.load(); }
     bool setVsysEnabled(bool enabled);
     bool isPoweredOn() const { return m_powerState == PowerState::On; }
     PowerState powerState() const { return m_powerState; }
     QString deviceState() const;
     void markPowerStateUnknown(const QString &reason = QString());
     QString lastError() const;
+
+    // Temperature health is owned by this serial-bound controller.  The
+    // worker generation is captured with every sample so late readings from
+    // a replaced worker cannot revive an old session.
+    TemperatureHealth temperatureHealth() const;
+    QString temperatureHealthName() const;
+    double observedTemperature() const;
+    double lastValidTemperature() const;
+    qint64 observedTemperatureAgeMs() const;
+    qint64 lastValidTemperatureAgeMs() const;
+    int temperatureInvalidCount() const;
+    quint64 temperatureGeneration() const;
+    quint64 automaticOffGeneration() const;
+    quint64 temperatureAutoOffGeneration() const;
+    QVariantMap temperatureStatus() const;
+    bool ensureTemperatureSafe(const QString &operation,
+                               int commandDeadlineMs = -1,
+                               const QString &requestId = QString());
+    void setTemperatureNearZeroThreshold(double thresholdC);
+    void setTemperatureConfirmationDelayMs(int delayMs);
+    void setTemperatureFreshnessMs(int freshnessMs);
 
     // Brightness
     bool setBrightness(double level);
@@ -81,7 +119,9 @@ public:
     double getCachedRj1Temperature() const;
 
     // Power (for Harriet Panel Tester report)
-    QVariantMap getPowerMeasurements();  // {vsys_power_mw, vddio_power_mw}
+    // On success returns both *_power_mw values; failures include
+    // power_error and use -999.0 sentinels.
+    QVariantMap getPowerMeasurements();
     void startTemperaturePolling(int intervalMs = 5000);
     void stopTemperaturePolling();
 
@@ -114,6 +154,8 @@ signals:
     void yFlipChanged(bool flip);
     void imageSent(bool success);
     void temperatureUpdated(double rj1, double da9272);
+    void temperatureHealthChanged(const QString &health, double observed,
+                                  quint64 generation);
     void errorOccurred(const QString &error);
     void logMessage(const QString &message);
 
@@ -126,6 +168,16 @@ private slots:
 private:
     bool failWithError(const QString &error);
     void setLastError(const QString &error);
+    bool isInvalidTemperature(double temperature) const;
+    void observeTemperature(double temperature, bool confirmationSample = false);
+    void startTemperatureConfirmation(quint64 generation);
+    bool readFreshTemperature(double *temperature, int commandDeadlineMs = -1);
+    QString temperatureFailure(const QString &errorCode,
+                               const QString &operation,
+                               const QString &requestId = QString()) const;
+    void resetTemperatureState(bool active, quint64 generation = 0);
+    void setTemperatureInactiveAfterPowerOff();
+    void automaticTemperaturePowerOff(quint64 generation);
 
     PythonBridge *m_bridge;  // Shared, not owned
     QTimer *m_tempPollTimer;
@@ -136,6 +188,10 @@ private:
     bool m_currentYFlip;
 
     // Instance management
+    bool attachArgo(int deviceIndex, const QString &variant, const QString &serial);
+    QMutex m_argoPowerMutex;
+    QString m_argoVariant;
+    std::atomic<bool> m_argoPowerPending{false};
     int m_instanceId = -1;      // Instance ID in PythonBridge (-1 = not connected)
     int m_deviceIndex = -1;     // Device index
     QString m_deviceSerial;     // Device serial number
@@ -154,6 +210,23 @@ private:
     double m_lastValidRj1Temp = -999.0;
     bool m_hasRj1TemperatureObservation = false;
     QElapsedTimer m_cacheClock;   // started in ctor; provides monotonic ms
+
+    mutable QMutex m_temperatureMutex;
+    QWaitCondition m_temperatureWait;
+    TemperatureHealth m_temperatureHealth = TemperatureHealth::Unknown;
+    double m_observedTemperature = -999.0;
+    qint64 m_observedTemperatureAtMs = -1;
+    double m_lastValidTemperature = -999.0;
+    qint64 m_lastValidTemperatureAtMs = -1;
+    int m_temperatureInvalidCount = 0;
+    quint64 m_temperatureGeneration = 0;
+    quint64 m_temperatureAutoOffGeneration = 0;
+    bool m_temperatureActive = false;
+    bool m_temperatureConfirmationActive = false;
+    bool m_temperatureAutoOffClaimed = false;
+    double m_temperatureNearZeroThresholdC = TEMPERATURE_NEAR_ZERO_THRESHOLD_C;
+    int m_temperatureConfirmationDelayMs = TEMPERATURE_CONFIRMATION_DELAY_MS;
+    qint64 m_temperatureFreshnessMs = TEMPERATURE_FRESHNESS_MS;
 };
 
 #endif // CORNEACONTROLLER_H

@@ -27,6 +27,7 @@ struct DeviceInfo {
     int index;
     QString serial;
     QString displayName;  // "Index 0: SERIAL"
+    bool isArgo = false;
 };
 
 class PythonBridge : public QObject
@@ -103,7 +104,7 @@ public:
     // Multi-instance device management
     int createDeviceInstance(int deviceIndex, const QString &hardwareVariant = "standard",
                              const QString &expectedSerial = QString(),
-                             QString *error = nullptr);  // Returns instanceId, -1 on failure
+                             QString *error = nullptr, bool isArgo = false);  // Returns instanceId, -1 on failure
     int preInitDeviceInstance(int deviceIndex, const QString &hardwareVariant = "standard",
                               const QString &expectedSerial = QString()); // Light init: FTDI only, no RJ1/panel needed
     void destroyDeviceInstance(int instanceId);
@@ -141,9 +142,14 @@ public:
     QVariantMap getChipInfoDecoded(int instanceId);
     QString getChipRevision(int instanceId);
     double getLeaTemperature(int instanceId);   // RJ1-RAX internal temp sensor
+    // Same read with a caller-owned command deadline.  This is used by
+    // temperature admission so a preflight cannot outlive the operation it
+    // is protecting.
+    double getLeaTemperatureWithDeadline(int instanceId, int commandDeadlineMs);
     double getDa9272Temperature(int instanceId);
     // Power measurements (for Harriet "Panel Tester" report)
-    // Returns {vsys_power_mw, vddio_power_mw}
+    // Returns {vsys_power_mw, vddio_power_mw}; failures also include
+    // power_error and use -999.0 sentinels.
     QVariantMap getPowerMeasurements(int instanceId);
     QVariantMap getPackageVersions(int instanceId);
     QString getPanelId(int instanceId);
@@ -186,7 +192,7 @@ private:
     void clearInstanceError(int instanceId);
     void clearError();
     PyObject* getDeviceInstance(int instanceId) const;
-
+    void logDemuraRlutState(int instanceId, const QString &operation);
     bool isRetryableTransportFailure(const QString &errorCode,
                                      const QString &detail) const;
     void setSessionState(int instanceId, SessionState state,
@@ -196,11 +202,13 @@ private:
                               int cleanupTimeoutMs = 1000);
     bool recoverDeviceInstance(int instanceId, int budgetMs,
                                QString *error = nullptr);
+    bool isArgoInstance(int instanceId) const;
     void startRecoveryAsync(int instanceId);
     QJsonObject subprocessCallWithRecovery(int instanceId, const QString &cmd,
                                            const QJsonObject &args,
                                            int commandDeadlineMs,
                                            bool retryOnTransport = true);
+
     bool m_initialized;
     PyObject *m_module;
     PyObject *m_corneaClass;
@@ -225,7 +233,7 @@ private:
     QMap<int, PyObject*> m_deviceInstances;  // instanceId -> CorneaRax720
     QMap<int, bool> m_initOkMap;             // instanceId -> init_ok status
     QMap<int, QString> m_serialMap;          // instanceId -> serial number
-    int m_nextInstanceId = 0;
+    QAtomicInteger<int> m_nextInstanceId{0};
 
     // Phase 2 subprocess mode. When m_useSubprocess is true, each
     // instanceId gets a PanelSubprocess in m_panelProcs INSTEAD of a
@@ -244,6 +252,7 @@ private:
         int deviceIndex = -1;
         QString hardwareVariant;
         QString expectedSerial;
+        bool isArgo = false;
     };
     struct SessionCoordinator {
         SessionState state = SessionState::Unavailable;

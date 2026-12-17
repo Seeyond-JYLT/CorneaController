@@ -81,6 +81,11 @@ double DeviceControlPanel::getRj1Temperature() const
 
 void DeviceControlPanel::setDeviceInfo(const DeviceInfo &info)
 {
+    if (info.isArgo && !m_deviceInfo.isArgo) {
+        m_cmbVariant->clear();
+        m_cmbVariant->addItems({QStringLiteral("F43V2"), QStringLiteral("F43V3"),
+                                QStringLiteral("V25LV1"), QStringLiteral("V25RV1")});
+    }
     m_deviceInfo = info;
 
     // Update device name label
@@ -88,6 +93,7 @@ void DeviceControlPanel::setDeviceInfo(const DeviceInfo &info)
 
     // Enable power on button since we have a valid device
     m_btnPowerOn->setEnabled(true);
+    if (info.isArgo) updateUIState();
 }
 
 void DeviceControlPanel::setImageLoader(ImageLoader *loader)
@@ -97,6 +103,7 @@ void DeviceControlPanel::setImageLoader(ImageLoader *loader)
 
 void DeviceControlPanel::setVariant(const QString &variant)
 {
+    if (isArgo() && m_cmbVariant->findText(variant) < 0) return;
     m_currentVariant = variant;
     int index = m_cmbVariant->findText(variant);
     if (index >= 0) {
@@ -127,8 +134,15 @@ DeviceControlPanel::OpResult DeviceControlPanel::powerOnCore()
         r.error = QStringLiteral("No device assigned");
         return r;
     }
+    if (isArgo()) {
+        r.ok = m_controller->powerOnArgo(deviceIndex(), m_currentVariant, deviceSerial());
+        if (!r.ok) r.error = m_controller->lastError();
+        return r;
+    }
     if (m_controller->isConnected() && m_controller->isPoweredOn()) {
-        r.ok = true;
+        r.ok = m_controller->ensureTemperatureSafe(
+            QStringLiteral("PowerOn"), m_bridge->powerDeadlineMs());
+        if (!r.ok) r.error = m_controller->lastError();
         return r;
     }
     const QString variant = m_currentVariant;
@@ -153,13 +167,34 @@ DeviceControlPanel::OpResult DeviceControlPanel::powerOnCore()
 DeviceControlPanel::OpResult DeviceControlPanel::powerOffCore()
 {
     OpResult r{};
+    if (isArgo()) {
+        r.ok = m_controller->argoPowerOff(deviceIndex(), m_currentVariant, deviceSerial());
+        if (!r.ok) r.error = m_controller->lastError();
+        return r;
+    }
     if (!isConnected()) {
-        r.ok = true;   // already off: idempotent success
+        if (m_controller->powerState() == CorneaController::PowerState::Off) {
+            r.ok = true;   // already verified off: idempotent success
+        } else {
+            r.error = m_controller->lastError().isEmpty()
+                ? QStringLiteral("Power off failed: device state is unknown")
+                : m_controller->lastError();
+        }
         return r;
     }
 
-    // Production changes panel/LEA frequently. Destroy the hardware instance
-    // on power-off so the next DUT starts from a fresh serial-bound connect.
+    // Verify hardware power-down before destroying the instance. Disconnect
+    // cleanup is not evidence that rails reached Off; a NACK, timeout, or
+    // bridge loss must remain a failed/Unknown operation.
+    CorneaController *controller = m_controller.get();
+    if (!controller->powerOff()) {
+        r.error = controller->lastError().isEmpty()
+            ? QStringLiteral("Power off failed") : controller->lastError();
+        return r;
+    }
+
+    // Production changes panel/LEA frequently. Destroy the verified-off
+    // instance so the next DUT starts from a fresh serial-bound connect.
     m_controller->disconnect();
     r.ok = !isConnected();
     if (!r.ok) {
@@ -593,11 +628,12 @@ void DeviceControlPanel::updateUIState()
     // otherwise re-enable PowerOn during the 5+ s full-init window, letting
     // a quick second click spawn a duplicate CorneaRax720 that races on
     // pyftdi resources.
-    m_btnPowerOn->setEnabled(!poweredOn && hasDevice && !m_powerOpInProgress);
-    m_btnPowerOff->setEnabled(poweredOn && !m_powerOpInProgress);
+    const bool argoNeedsPowerOff = isArgo() && m_controller->argoPowerPending();
+    m_btnPowerOn->setEnabled(!poweredOn && hasDevice && !m_powerOpInProgress && !argoNeedsPowerOff);
+    m_btnPowerOff->setEnabled((poweredOn || isArgo()) && !m_powerOpInProgress);
 
     // Variant can only be changed when powered off
-    m_cmbVariant->setEnabled(!poweredOn);
+    m_cmbVariant->setEnabled(!poweredOn && !argoNeedsPowerOff && !m_powerOpInProgress);
 
     // Other controls only make sense when powered
     m_sliderBrightness->setEnabled(poweredOn);
@@ -1182,9 +1218,22 @@ void DeviceControlPanel::onControllerTemperatureUpdated(double rj1, double da927
         return QString("%1 C").arg(temp, 0, 'f', 1);
     };
 
+    const QString temperatureHealth = m_controller
+        ? m_controller->temperatureHealthName() : QStringLiteral("Unknown");
+    const bool temperatureFault = temperatureHealth == QStringLiteral("Suspect")
+                               || temperatureHealth == QStringLiteral("Invalid");
     const bool invalidRj1 = !std::isfinite(rj1)
                          || (rj1 <= -30.0 && rj1 > -900.0);
-    if (invalidRj1) {
+    if (temperatureFault) {
+        const QString health = temperatureFault ? temperatureHealth
+                                                : QStringLiteral("Invalid");
+        m_lblRj1Temp->setText(QString("%1 (%2 C)").arg(health).arg(rj1, 0, 'f', 1));
+        m_lblRj1Temp->setStyleSheet(temperatureHealth == QStringLiteral("Suspect")
+                                        ? "color: darkorange; font-weight: bold;"
+                                        : "color: red; font-weight: bold;");
+        m_commandError = true;
+        updateUIState();
+    } else if (invalidRj1) {
         m_lblRj1Temp->setText(QString("Invalid (%1 C)").arg(rj1, 0, 'f', 1));
         m_lblRj1Temp->setStyleSheet("color: red; font-weight: bold;");
         m_commandError = true;

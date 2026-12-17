@@ -358,7 +358,7 @@ class MultiPanelWorkerArchitectureTests(unittest.TestCase):
         bridge_connect = function_body(
             bridge,
             "int PythonBridge::createDeviceInstance(int deviceIndex, const QString &hardwareVariant,\n"
-            "                                       const QString &expectedSerial, QString *error)",
+            "                                       const QString &expectedSerial, QString *error, bool isArgo)",
         )
         self.assertIn("if (error) *error = detail", bridge_connect)
 
@@ -417,7 +417,7 @@ class MultiPanelWorkerArchitectureTests(unittest.TestCase):
         body = function_body(
             read("src/pythonbridge.cpp"),
             "int PythonBridge::createDeviceInstance(int deviceIndex, const QString &hardwareVariant,\n"
-            "                                       const QString &expectedSerial, QString *error)",
+            "                                       const QString &expectedSerial, QString *error, bool isArgo)",
         )
         dispatch_start = body.index("dispatch(")
         dispatch_call = call_expression(body, dispatch_start)

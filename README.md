@@ -1,5 +1,8 @@
 # Cornea Controller Integration Guide
 
+The line-delimited JSON TCP command reference, including `getPower`, is in
+[`docs/TCP API.md`](docs/TCP%20API.md).
+
 This guide explains how to set up the development environment and integrate the CorneaWidget into your Qt project.
 
 ---

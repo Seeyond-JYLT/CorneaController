@@ -53,6 +53,28 @@ class FakeCorneaPowerOnFailure(FakeCornea):
         return False
 
 
+class FakeCorneaDemuraState(FakeCornea):
+    cornea_serial = "RJ1-SERIAL"
+
+    def rj1_get_demura_rlut_state(self):
+        return {"demura_enabled": True, "rlut_enabled": False}
+
+
+class FakeCorneaDemuraStateFailure(FakeCornea):
+    cornea_serial = "RJ1-SERIAL"
+
+    def rj1_get_demura_rlut_state(self):
+        raise RuntimeError("state read NACK")
+
+
+class FakeCorneaInitSuccess(FakeCorneaDemuraState):
+    def __init__(self, **kwargs):
+        super().__init__(panel_id="04830377")
+        self.init_ok = True
+        self.cornea_serial = str(kwargs.get("cornea_serial") or self.cornea_serial)
+        self.state_vals = {"unique_chip_id_str": self.panel_id}
+
+
 class FakeCorneaInitNack:
     def __init__(self, **kwargs):
         self.init_ok = False
@@ -63,6 +85,72 @@ class FakeCorneaInitNack:
 
 
 class DefectMapExportTests(unittest.TestCase):
+    def test_successful_init_logs_decoded_demura_rlut_state(self):
+        package = types.ModuleType("ar_display_lab_lib")
+        package.__path__ = []
+        control_boards = types.ModuleType("ar_display_lab_lib.control_boards")
+        control_boards.__path__ = []
+        cornea_module = types.ModuleType(
+            "ar_display_lab_lib.control_boards.cornea_rax720"
+        )
+        cornea_module.CorneaRax720 = FakeCorneaInitSuccess
+
+        modules = {
+            "ar_display_lab_lib": package,
+            "ar_display_lab_lib.control_boards": control_boards,
+            "ar_display_lab_lib.control_boards.cornea_rax720": cornea_module,
+        }
+        worker = Worker()
+        with patch.dict(sys.modules, modules), self.assertLogs(
+            "panel_worker", level="INFO"
+        ) as captured:
+            result = worker.cmd_init({"cornea_index": 4})
+
+        self.assertTrue(result["init_ok"])
+        state_logs = [
+            message for message in captured.output
+            if "RJ1_DEMURA_RLUT_STATE " in message
+        ]
+        self.assertEqual(1, len(state_logs))
+        self.assertIn("operation=init", state_logs[0])
+        self.assertIn("instance=4", state_logs[0])
+        self.assertIn("serial=RJ1-SERIAL", state_logs[0])
+        self.assertIn("demura=true", state_logs[0])
+        self.assertIn("rlut=false", state_logs[0])
+
+    def test_demura_rlut_query_failure_warns_without_failing_power_on(self):
+        worker = Worker()
+        worker.cornea = FakeCorneaDemuraStateFailure()
+        worker._cornea_index = 2
+
+        with self.assertLogs("panel_worker", level="WARNING") as captured:
+            result = worker.cmd_powerOn({})
+
+        self.assertTrue(result["init_ok"])
+        self.assertTrue(any(
+            "RJ1_DEMURA_RLUT_STATE_QUERY_FAILED" in message
+            and "instance=2" in message
+            and "serial=RJ1-SERIAL" in message
+            for message in captured.output
+        ))
+
+    def test_successful_power_on_logs_demura_rlut_state(self):
+        worker = Worker()
+        worker.cornea = FakeCorneaDemuraState()
+        worker._cornea_index = 3
+
+        with self.assertLogs("panel_worker", level="INFO") as captured:
+            result = worker.cmd_powerOn({})
+
+        self.assertTrue(result["init_ok"])
+        self.assertTrue(any(
+            "RJ1_DEMURA_RLUT_STATE operation=powerOn" in message
+            and "instance=3" in message
+            and "demura=true" in message
+            and "rlut=false" in message
+            for message in captured.output
+        ))
+
     def test_init_classifies_panel_nack_as_non_retryable_hardware_failure(self):
         package = types.ModuleType("ar_display_lab_lib")
         package.__path__ = []

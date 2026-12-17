@@ -28,6 +28,25 @@ QString ensureRequestId(QJsonObject &command)
     }
     return requestId;
 }
+
+void applyApiResultMetadata(QJsonObject &response, const ApiResult &result,
+                            const QString &serial, const QString &requestId)
+{
+    const QString effectiveRequestId = result.requestId.isEmpty()
+        ? requestId : result.requestId;
+    if (!effectiveRequestId.isEmpty()) response[QStringLiteral("requestId")] = effectiveRequestId;
+    if (!serial.isEmpty()) response[QStringLiteral("serial")] = serial;
+    if (!result.serial.isEmpty()) response[QStringLiteral("serial")] = result.serial;
+    if (!result.errorCode.isEmpty()) response[QStringLiteral("errorCode")] = result.errorCode;
+    if (result.timeoutMs > 0) response[QStringLiteral("timeout_ms")] = result.timeoutMs;
+    if (!result.deviceState.isEmpty()) response[QStringLiteral("deviceState")] = result.deviceState;
+    if (!result.temperatureHealth.isEmpty()) {
+        response[QStringLiteral("temperatureHealth")] = result.temperatureHealth;
+        response[QStringLiteral("temperature_health")] = result.temperatureHealth;
+        response[QStringLiteral("temperature")] = result.temperature;
+        response[QStringLiteral("temperatureAgeMs")] = result.temperatureAgeMs;
+    }
+}
 }
 
 TcpServer::TcpServer(CorneaWidget *corneaWidget, QObject *parent)
@@ -319,9 +338,7 @@ QJsonObject TcpServer::handlePowerOn(const QJsonObject &params)
     ApiResult power = m_corneaWidget->powerOnBySerialEx(serial, variant, requestId);
     if (!power.success) {
         QJsonObject response = makeError(power.error);
-        if (!power.errorCode.isEmpty()) response["errorCode"] = power.errorCode;
-        if (power.timeoutMs > 0) response["timeout_ms"] = power.timeoutMs;
-        if (!power.deviceState.isEmpty()) response["deviceState"] = power.deviceState;
+        applyApiResultMetadata(response, power, serial, requestId);
         return response;
     }
 
@@ -348,17 +365,25 @@ QJsonObject TcpServer::handlePowerOn(const QJsonObject &params)
         QJsonObject response = makeError(timeout);
         response["timeout_ms"] = m_corneaWidget->powerDeadlineMs();
         response["deviceState"] = QStringLiteral("unknown");
+        response["serial"] = serial;
+        response["requestId"] = requestId;
         return response;
     }
     ApiResult brightness = m_corneaWidget->setBrightnessBySerialEx(
         serial, level, false, remainingPowerMs);
     if (!brightness.success) {
-        if (brightness.errorCode == QStringLiteral("COMMAND_TIMEOUT")) {
-            m_corneaWidget->markPowerStateUnknownBySerial(serial, brightness.error);
+        if (brightness.errorCode == QStringLiteral("COMMAND_TIMEOUT")
+            || brightness.errorCode == QStringLiteral("TEMPERATURE_CHECK_PENDING")
+            || brightness.errorCode == QStringLiteral("TEMPERATURE_INVALID")
+            || brightness.errorCode == QStringLiteral("RECOVERY_IN_PROGRESS")
+            || brightness.errorCode == QStringLiteral("RECOVERY_FAILED")) {
+            if (brightness.errorCode == QStringLiteral("COMMAND_TIMEOUT")
+                || brightness.errorCode == QStringLiteral("RECOVERY_IN_PROGRESS")
+                || brightness.errorCode == QStringLiteral("RECOVERY_FAILED")) {
+                m_corneaWidget->markPowerStateUnknownBySerial(serial, brightness.error);
+            }
             QJsonObject response = makeError(brightness.error);
-            response["errorCode"] = QStringLiteral("COMMAND_TIMEOUT");
-            response["timeout_ms"] = m_corneaWidget->powerDeadlineMs();
-            response["deviceState"] = QStringLiteral("unknown");
+            applyApiResultMetadata(response, brightness, serial, requestId);
             return response;
         }
         QJsonObject response = makeSuccess();
@@ -368,12 +393,15 @@ QJsonObject TcpServer::handlePowerOn(const QJsonObject &params)
             ? m_corneaWidget->lastErrorForSerial(serial) : brightness.error;
         response["deviceState"] = brightness.deviceState.isEmpty()
             ? m_corneaWidget->deviceStateBySerial(serial) : brightness.deviceState;
+        response["requestId"] = requestId;
+        response["serial"] = serial;
         return response;
     }
 
     QJsonObject response = makeSuccess();
     response["deviceState"] = power.deviceState.isEmpty()
         ? m_corneaWidget->deviceStateBySerial(serial) : power.deviceState;
+    applyApiResultMetadata(response, power, serial, requestId);
     return response;
 }
 
@@ -390,12 +418,11 @@ QJsonObject TcpServer::handlePowerOff(const QJsonObject &params)
         QJsonObject response = makeSuccess();
         response["deviceState"] = power.deviceState.isEmpty()
             ? m_corneaWidget->deviceStateBySerial(serial) : power.deviceState;
+        applyApiResultMetadata(response, power, serial, requestId);
         return response;
     }
     QJsonObject response = makeError(power.error);
-    if (!power.errorCode.isEmpty()) response["errorCode"] = power.errorCode;
-    if (power.timeoutMs > 0) response["timeout_ms"] = power.timeoutMs;
-    if (!power.deviceState.isEmpty()) response["deviceState"] = power.deviceState;
+    applyApiResultMetadata(response, power, serial, requestId);
     return response;
 }
 
@@ -414,13 +441,13 @@ QJsonObject TcpServer::handleSendImage(const QJsonObject &params)
     ApiResult result = m_corneaWidget->sendImageBySerialEx(serial, path);
     if (result.success) {
         QJsonObject response = makeSuccess();
-        if (!result.deviceState.isEmpty()) response["deviceState"] = result.deviceState;
+        applyApiResultMetadata(response, result, serial,
+                               params.value(QStringLiteral("requestId")).toString());
         return response;
     } else {
         QJsonObject response = makeError(result.error);
-        if (!result.errorCode.isEmpty()) response["errorCode"] = result.errorCode;
-        if (result.timeoutMs > 0) response["timeout_ms"] = result.timeoutMs;
-        if (!result.deviceState.isEmpty()) response["deviceState"] = result.deviceState;
+        applyApiResultMetadata(response, result, serial,
+                               params.value(QStringLiteral("requestId")).toString());
         return response;
     }
 }
@@ -442,13 +469,13 @@ QJsonObject TcpServer::handleSetBrightness(const QJsonObject &params)
     ApiResult result = m_corneaWidget->setBrightnessBySerialEx(serial, level);
     if (result.success) {
         QJsonObject response = makeSuccess();
-        if (!result.deviceState.isEmpty()) response["deviceState"] = result.deviceState;
+        applyApiResultMetadata(response, result, serial,
+                               params.value(QStringLiteral("requestId")).toString());
         return response;
     }
     QJsonObject response = makeError(result.error);
-    if (!result.errorCode.isEmpty()) response["errorCode"] = result.errorCode;
-    if (result.timeoutMs > 0) response["timeout_ms"] = result.timeoutMs;
-    if (!result.deviceState.isEmpty()) response["deviceState"] = result.deviceState;
+    applyApiResultMetadata(response, result, serial,
+                           params.value(QStringLiteral("requestId")).toString());
     return response;
 }
 
@@ -503,16 +530,45 @@ QJsonObject TcpServer::handleGetTemperature(const QJsonObject &params)
         return makeError("Missing 'serial' parameter");
     }
 
+    const QString requestId = params.value(QStringLiteral("requestId")).toString();
     double temp = m_corneaWidget->getTemperatureBySerial(serial);
-    if (!std::isfinite(temp) || temp <= -30.0) {
-        return makeError(QString(
-            "INVALID_TEMPERATURE: invalid RJ1 temperature %1 C")
-            .arg(temp, 0, 'f', 1));
+    const QVariantMap status = m_corneaWidget->temperatureStatusBySerial(serial);
+    const QString health = status.value("temperatureHealth", "Unknown").toString();
+    const bool invalidCandidate = !std::isfinite(temp) || temp <= -30.0;
+    if (health == QStringLiteral("Invalid") || invalidCandidate
+        || health == QStringLiteral("Suspect")) {
+        const bool pending = health == QStringLiteral("Suspect");
+        QJsonObject response = makeError(pending
+            ? QString("TEMPERATURE_CHECK_PENDING: RJ1 confirmation pending at %1 C")
+                  .arg(temp, 0, 'f', 1)
+            : QString("TEMPERATURE_INVALID: INVALID_TEMPERATURE: invalid RJ1 temperature %1 C")
+                  .arg(temp, 0, 'f', 1));
+        response["errorCode"] = pending
+            ? QStringLiteral("TEMPERATURE_CHECK_PENDING")
+            : QStringLiteral("TEMPERATURE_INVALID");
+        response["serial"] = serial;
+        response["requestId"] = requestId;
+        response["deviceState"] = m_corneaWidget->deviceStateBySerial(serial);
+        response["temperatureHealth"] = health;
+        response["temperature_health"] = health;
+        response["temperature"] = temp;
+        response["temperatureAgeMs"] = status.value("temperatureAgeMs", -1).toLongLong();
+        return response;
     }
 
     QJsonObject data;
     data["temperature"] = temp;
-    return makeSuccess(data);
+    data["temperatureHealth"] = status.value("temperatureHealth", "Unknown").toString();
+    data["temperature_health"] = status.value("temperature_health", "Unknown").toString();
+    data["temperatureAgeMs"] = status.value("temperatureAgeMs", -1).toLongLong();
+    data["lastValidTemperature"] = status.value("lastValidTemperature", -999.0).toDouble();
+    data["lastValidAgeMs"] = status.value("lastValidAgeMs", -1).toLongLong();
+    data["temperatureGeneration"] = static_cast<qint64>(status.value("temperatureGeneration", 0).toULongLong());
+    QJsonObject response = makeSuccess(data);
+    response["requestId"] = requestId;
+    response["serial"] = serial;
+    response["deviceState"] = m_corneaWidget->deviceStateBySerial(serial);
+    return response;
 }
 
 QJsonObject TcpServer::handleGetPower(const QJsonObject &params)
@@ -523,13 +579,54 @@ QJsonObject TcpServer::handleGetPower(const QJsonObject &params)
     }
 
     QVariantMap p = m_corneaWidget->getPowerBySerial(serial);
-    double vsys = p.value("vsys_power_mw", -999.0).toDouble();
-    double vddio = p.value("vddio_power_mw", -999.0).toDouble();
+    const QString requestId = params.value(QStringLiteral("requestId")).toString();
+    if (p.contains("temperature_error")) {
+        QJsonObject response = makeError(p.value("temperature_error").toString());
+        response["errorCode"] = p.value("temperatureHealth").toString() == QStringLiteral("Invalid")
+            ? QStringLiteral("TEMPERATURE_INVALID")
+            : QStringLiteral("TEMPERATURE_CHECK_PENDING");
+        response["serial"] = serial;
+        response["requestId"] = requestId;
+        response["deviceState"] = m_corneaWidget->deviceStateBySerial(serial);
+        response["temperatureHealth"] = p.value("temperatureHealth", "Unknown").toString();
+        response["temperature"] = p.value("temperature", -999.0).toDouble();
+        response["temperatureAgeMs"] = p.value("temperatureAgeMs", -1).toLongLong();
+        return response;
+    }
+    const QString powerError = p.value("power_error").toString().trimmed();
+    if (!powerError.isEmpty()) {
+        QJsonObject response = makeError(QString("POWER_READ_FAILED: %1").arg(powerError));
+        response["serial"] = serial;
+        response["requestId"] = requestId;
+        response["deviceState"] = m_corneaWidget->deviceStateBySerial(serial);
+        return response;
+    }
+
+    bool vsysConverted = false;
+    bool vddioConverted = false;
+    const double vsys = p.value("vsys_power_mw").toDouble(&vsysConverted);
+    const double vddio = p.value("vddio_power_mw").toDouble(&vddioConverted);
+    if (!p.contains("vsys_power_mw") || !vsysConverted
+        || !std::isfinite(vsys) || vsys == -999.0) {
+        return makeError("POWER_READ_FAILED: invalid or missing vsys_power_mw");
+    }
+    if (!p.contains("vddio_power_mw") || !vddioConverted
+        || !std::isfinite(vddio) || vddio == -999.0) {
+        return makeError("POWER_READ_FAILED: invalid or missing vddio_power_mw");
+    }
 
     QJsonObject data;
     data["vsys_power_mw"] = vsys;
     data["vddio_power_mw"] = vddio;
-    return makeSuccess(data);
+    const QVariantMap status = m_corneaWidget->temperatureStatusBySerial(serial);
+    data["temperatureHealth"] = status.value("temperatureHealth", "Unknown").toString();
+    data["temperature"] = status.value("temperature", -999.0).toDouble();
+    data["temperatureAgeMs"] = status.value("temperatureAgeMs", -1).toLongLong();
+    QJsonObject response = makeSuccess(data);
+    response["requestId"] = requestId;
+    response["serial"] = serial;
+    response["deviceState"] = m_corneaWidget->deviceStateBySerial(serial);
+    return response;
 }
 
 QJsonObject TcpServer::handleGetVersions(const QJsonObject &params)
@@ -562,7 +659,7 @@ QJsonObject TcpServer::handleGetVersions(const QJsonObject &params)
 }
 QJsonObject TcpServer::handleGetStatus(const QJsonObject &params)
 {
-    Q_UNUSED(params);
+    const QString requestId = params.value(QStringLiteral("requestId")).toString();
 
     QJsonArray devices;
     QStringList serials = m_corneaWidget->getDeviceSerials();
@@ -575,13 +672,23 @@ QJsonObject TcpServer::handleGetStatus(const QJsonObject &params)
         dev["variant"] = m_corneaWidget->getVariantBySerial(serial);
         dev["deviceState"] = m_corneaWidget->deviceStateBySerial(serial);
         dev["sessionState"] = m_corneaWidget->sessionStateBySerial(serial);
+        const QVariantMap temperature = m_corneaWidget->temperatureStatusBySerial(serial);
+        dev["temperatureHealth"] = temperature.value("temperatureHealth", "Unknown").toString();
+        dev["temperature_health"] = temperature.value("temperature_health", "Unknown").toString();
+        dev["temperature"] = temperature.value("temperature", -999.0).toDouble();
+        dev["temperatureAgeMs"] = temperature.value("temperatureAgeMs", -1).toLongLong();
+        dev["lastValidTemperature"] = temperature.value("lastValidTemperature", -999.0).toDouble();
+        dev["lastValidAgeMs"] = temperature.value("lastValidAgeMs", -1).toLongLong();
+        dev["temperatureGeneration"] = static_cast<qint64>(temperature.value("temperatureGeneration", 0).toULongLong());
         devices.append(dev);
     }
 
     QJsonObject data;
     data["deviceCount"] = devices.size();
     data["devices"] = devices;
-    return makeSuccess(data);
+    QJsonObject response = makeSuccess(data);
+    response["requestId"] = requestId;
+    return response;
 }
 
 QJsonObject TcpServer::handleListDevices(const QJsonObject &params)
@@ -650,13 +757,13 @@ QJsonObject TcpServer::handleSendImageByName(const QJsonObject &params)
     if (result.success)
     {
         QJsonObject response = makeSuccess();
-        if (!result.deviceState.isEmpty()) response["deviceState"] = result.deviceState;
+        applyApiResultMetadata(response, result, serial,
+                               params.value(QStringLiteral("requestId")).toString());
         return response;
     }
     QJsonObject response = makeError(result.error);
-    if (!result.errorCode.isEmpty()) response["errorCode"] = result.errorCode;
-    if (result.timeoutMs > 0) response["timeout_ms"] = result.timeoutMs;
-    if (!result.deviceState.isEmpty()) response["deviceState"] = result.deviceState;
+    applyApiResultMetadata(response, result, serial,
+                           params.value(QStringLiteral("requestId")).toString());
     return response;
 }
 
@@ -687,6 +794,10 @@ QJsonObject TcpServer::makeError(const QString &message)
         obj["errorCode"] = QStringLiteral("RECOVERY_IN_PROGRESS");
     } else if (message.contains(QStringLiteral("RECOVERY_FAILED"))) {
         obj["errorCode"] = QStringLiteral("RECOVERY_FAILED");
+    } else if (message.contains(QStringLiteral("TEMPERATURE_CHECK_PENDING"))) {
+        obj["errorCode"] = QStringLiteral("TEMPERATURE_CHECK_PENDING");
+    } else if (message.contains(QStringLiteral("TEMPERATURE_INVALID"))) {
+        obj["errorCode"] = QStringLiteral("TEMPERATURE_INVALID");
     } else if (message.contains(QStringLiteral("USB_BUSY_TIMEOUT"))) {
         obj["errorCode"] = QStringLiteral("USB_BUSY_TIMEOUT");
     } else if (message.contains(QStringLiteral("USB_TRANSPORT_LOST"))) {

@@ -59,6 +59,7 @@ public:
     void setImageLoader(ImageLoader *loader);
 
     // Device info accessors
+    bool isArgo() const { return m_deviceInfo.isArgo; }
     int deviceIndex() const { return m_deviceInfo.index; }
     QString deviceSerial() const { return m_deviceInfo.serial; }
     QString getPanelId() const;

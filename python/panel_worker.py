@@ -33,6 +33,8 @@ getPanelId  → str (UCID); empty string if not available yet.
 getTemperature  args: cached (bool, default false). When false, calls
             get_lea_temperature(); when true, just returns the last cached
             HW read. Cache is owned by this worker process.
+getPower     → vsys_power_mw and vddio_power_mw, read from the RJ1
+            ``pwr[rail].get_power()`` values (watts converted to mW).
 sendImage   args: path (str) — load .png / .raw from disk and write_rj1_frame.
             Phase 2 will add raw bytes via stdin; for Phase 1 we keep it
             file-based to match the CC server's existing imageloader path.
@@ -244,12 +246,69 @@ def err(req_id, message: str, error_code: str = "") -> dict:
 # ---------------------------------------------------------------------------
 class Worker:
     def __init__(self):
-        self.cornea = None              # CorneaRax720 instance
+        self.cornea = None
+        self.is_argo = False
+        self.argo_safe_to_remove = False
+        self.allow_default_hdf5 = False
         self.cached_temp: float = -999.0  # last successful get_lea_temperature
         self.cal_path: str = ""
         self.defect_map_output_root: str = ""
         self.python_exe: str = sys.executable
         self._exported_defect_map_ids: set[str] = set()
+        self._cornea_index: int | None = None
+
+    @staticmethod
+    def _state_flag(state: dict, *keys: str) -> bool:
+        """Decode one boolean from the vendor demura/RLUT state mapping.
+
+        Vendor releases have used both ``demura``/``rlut`` and
+        ``*_enabled`` names.  Do not silently turn a missing or malformed
+        value into False: that would make a failed state query look like a
+        real hardware state in the log.
+        """
+        for key in keys:
+            if key not in state:
+                continue
+            value = state[key]
+            if isinstance(value, bool):
+                return value
+            if isinstance(value, (int, float)) and value in (0, 1):
+                return bool(value)
+            if isinstance(value, str):
+                normalized = value.strip().lower()
+                if normalized in {"true", "1", "on", "enabled"}:
+                    return True
+                if normalized in {"false", "0", "off", "disabled"}:
+                    return False
+            raise ValueError(f"{key} is not boolean: {value!r}")
+        raise KeyError("missing " + "/".join(keys))
+
+    def _log_demura_rlut_state(self, operation: str, panel_id: str) -> None:
+        """Log final RJ1 Demura/RLUT state without affecting initialization."""
+        serial = str(getattr(self.cornea, "cornea_serial", "") or "")
+        instance = (
+            str(self._cornea_index)
+            if self._cornea_index is not None else "<unknown>"
+        )
+        context = (
+            f"operation={operation} instance={instance} "
+            f"serial={serial or '<unknown>'} panel_id={panel_id or '<unknown>'}"
+        )
+        try:
+            state = self._require().rj1_get_demura_rlut_state()
+            if not isinstance(state, dict):
+                raise TypeError(f"unexpected result type {type(state).__name__}")
+            demura = self._state_flag(state, "demura", "demura_enabled")
+            rlut = self._state_flag(state, "rlut", "rlut_enabled")
+        except Exception as exc:
+            log.warning("RJ1_DEMURA_RLUT_STATE_QUERY_FAILED %s error=%s",
+                        context, exc)
+            return
+
+        log.info(
+            "RJ1_DEMURA_RLUT_STATE %s demura=%s rlut=%s",
+            context, str(demura).lower(), str(rlut).lower(),
+        )
 
     def cmd_init(self, args: dict) -> dict:
         if self.cornea is not None:
@@ -257,6 +316,28 @@ class Worker:
 
         self.cal_path = str(args.get("cal_path", ""))
         self.defect_map_output_root = str(args.get("defect_map_output_root", ""))
+
+        if args.get("board_type") == "argo":
+            from ar_display_lab_lib.control_boards.argo_rax720 import ArgoRax720
+
+            serial = str(args.get("cornea_serial") or "").strip()
+            if not serial:
+                raise RuntimeError("SERIAL_NOT_FOUND: Argo requires a board serial")
+            board = ArgoRax720(
+                board_serial=serial,
+                hardware_variant=args["hardware_variant"],
+                cal_path=self.cal_path or None,
+                init_board=False,
+                auto_flash_firmware=False,
+            )
+            if board.board_serial != serial:
+                board.close()
+                raise RuntimeError(f"SERIAL_MISMATCH: expected {serial}, actual {board.board_serial}")
+            self.cornea = board
+            self.is_argo = True
+            self.argo_safe_to_remove = False
+            self.allow_default_hdf5 = bool(args.get("allow_default_hdf5", False))
+            return {"init_ok": True, "cornea_serial": serial}
 
         # Import deferred — keeps `ping` / `init` self-tests fast and lets
         # the parent test stdin/stdout wiring without paying the ~1-3 s
@@ -327,6 +408,7 @@ class Worker:
             "console_log_level": int(args.get("console_log_level", 20)),
             "hardware_variant":  str(args.get("hardware_variant", "F33L")),
         }
+        self._cornea_index = resolved_index
         t0 = time.monotonic()
         init_capture = _InitFailureCapture()
         vendor_logger = logging.getLogger(
@@ -371,6 +453,8 @@ class Worker:
                 "failure_reason": init_capture.best_reason(),
                 "retryable": False,
             })
+        elif kwargs["init_rj1"]:
+            self._log_demura_rlut_state("init", panel_id)
         return result
 
     def _require(self):
@@ -464,7 +548,11 @@ class Worker:
         if cornea_logger is not None:
             cornea_logger.addHandler(capture)
         try:
-            result = c.system_power_on()
+            if self.is_argo:
+                self.argo_safe_to_remove = False
+                result = c.system_power_on(allow_default_hdf5=self.allow_default_hdf5)
+            else:
+                result = c.system_power_on()
         finally:
             if cornea_logger is not None:
                 cornea_logger.removeHandler(capture)
@@ -475,10 +563,19 @@ class Worker:
             panel_id = self._require_panel_id("powerOn")
             data["panel_id"] = panel_id
             data["defect_maps"] = self._export_defect_maps_once(panel_id)
+            self._log_demura_rlut_state("powerOn", panel_id)
         return data
 
     def cmd_powerOff(self, args: dict) -> dict:
         c = self._require()
+        if self.is_argo:
+            self.argo_safe_to_remove = False
+            result = c.prepare_for_dut_swap()
+            if getattr(result, "safe_to_remove", None) is not True:
+                raise RuntimeError(f"DUT_REMOVAL_UNCONFIRMED: {result!r}")
+            self.argo_safe_to_remove = True
+            self.cached_temp = -999.0
+            return {"safe_to_remove": True}
         capture = _PowerErrorCapture()
         cornea_logger = _handler_logger(getattr(c, "logger", None))
         if cornea_logger is not None:
@@ -500,16 +597,29 @@ class Worker:
         """
         had_instance = self.cornea is not None
         if self.cornea is not None:
-            try:
-                self.cornea.system_power_off()
-            except Exception as e:
-                log.warning("system_power_off during reset raised: %s", e)
+            if self.is_argo:
+                self._close_argo()
+            else:
+                try:
+                    self.cornea.system_power_off()
+                except Exception as e:
+                    log.warning("system_power_off during reset raised: %s", e)
             self.cornea = None
             gc.collect()
+        self.is_argo = False
+        self.argo_safe_to_remove = False
         self.cached_temp = -999.0
         self.cal_path = ""
         self.defect_map_output_root = ""
         return {"had_instance": had_instance}
+
+    def _close_argo(self) -> None:
+        if not self.argo_safe_to_remove:
+            try:
+                self.cmd_powerOff({})
+            except Exception as exc:
+                log.warning("Argo cleanup could not verify discharge: %s", exc)
+        self.cornea.close()
 
     def cmd_setBrightness(self, args: dict) -> dict:
         c = self._require()
@@ -563,6 +673,44 @@ class Worker:
             "non_finite": non_finite,
         }
 
+    def cmd_getPower(self, args: dict) -> dict:
+        """Read the two RJ1 PMIC rails and expose values in milliwatts.
+
+        ``get_power`` returns watts in the vendor API.  Keep the conversion
+        here, next to the direct embedded-Python implementation, so both
+        execution modes expose the same TCP contract.
+        """
+        c = self._require()
+        power = getattr(c, "pwr", None)
+        if power is None:
+            raise RuntimeError("power monitor unavailable: missing pwr mapping")
+
+        values = {}
+        for rail_name in ("vsys", "vddio"):
+            try:
+                watts = float(power[rail_name].get_power())
+            except (KeyError, TypeError, ValueError, AttributeError,
+                    OverflowError) as exc:
+                raise RuntimeError(
+                    f"power monitor unavailable for {rail_name}: {exc}"
+                ) from exc
+            if not math.isfinite(watts):
+                raise RuntimeError(
+                    f"power monitor returned non-finite {rail_name}: {watts!r}"
+                )
+            milliwatts = watts * 1000.0
+            if not math.isfinite(milliwatts):
+                raise RuntimeError(
+                    f"power monitor returned non-finite {rail_name} after mW conversion: "
+                    f"{milliwatts!r}"
+                )
+            if milliwatts == -999.0:
+                raise RuntimeError(
+                    f"power monitor returned sentinel {rail_name}: -999.0"
+                )
+            values[f"{rail_name}_power_mw"] = milliwatts
+        return values
+
     def cmd_sendImage(self, args: dict) -> dict:
         """Load an image from disk (PNG / NPY) and write_rj1_frame.
 
@@ -604,24 +752,32 @@ class Worker:
         # rax_lib's API is rj1_set_x_flip_offset(flip, offset). CC server
         # only carries a boolean through its API surface; preserve the
         # current offset by reading it first and writing back unchanged.
-        cur_flip, cur_offset = c.rj1_get_x_flip_offset()
-        c.rj1_set_x_flip_offset(flip=bool(args["flip"]), offset=int(cur_offset))
+        if self.is_argo:
+            _, cur_offset = c.rj1.get_x_flip_offset()
+            c.rj1.set_x_flip_offset(flip=bool(args["flip"]), offset=int(cur_offset))
+        else:
+            _, cur_offset = c.rj1_get_x_flip_offset()
+            c.rj1_set_x_flip_offset(flip=bool(args["flip"]), offset=int(cur_offset))
         return {"flip": bool(args["flip"]), "offset": int(cur_offset)}
 
     def cmd_setYFlip(self, args: dict) -> dict:
         c = self._require()
-        cur_flip, cur_offset = c.rj1_get_y_flip_offset()
-        c.rj1_set_y_flip_offset(flip=bool(args["flip"]), offset=int(cur_offset))
+        if self.is_argo:
+            _, cur_offset = c.rj1.get_y_flip_offset()
+            c.rj1.set_y_flip_offset(flip=bool(args["flip"]), offset=int(cur_offset))
+        else:
+            _, cur_offset = c.rj1_get_y_flip_offset()
+            c.rj1_set_y_flip_offset(flip=bool(args["flip"]), offset=int(cur_offset))
         return {"flip": bool(args["flip"]), "offset": int(cur_offset)}
 
     def cmd_getXFlip(self, args: dict) -> dict:
         c = self._require()
-        flip, offset = c.rj1_get_x_flip_offset()
+        flip, offset = c.rj1.get_x_flip_offset() if self.is_argo else c.rj1_get_x_flip_offset()
         return {"flip": bool(flip), "offset": int(offset)}
 
     def cmd_getYFlip(self, args: dict) -> dict:
         c = self._require()
-        flip, offset = c.rj1_get_y_flip_offset()
+        flip, offset = c.rj1.get_y_flip_offset() if self.is_argo else c.rj1_get_y_flip_offset()
         return {"flip": bool(flip), "offset": int(offset)}
 
     def cmd_getChipInfoDecoded(self, args: dict) -> dict:
@@ -644,7 +800,7 @@ class Worker:
         # boards where that probe isn't wired. Return -999.0 sentinel so
         # CC's existing "if temp > -900" logic stays correct.
         try:
-            t = c.get_da9272_temperature()
+            t = c.get_pmic_temperature() if self.is_argo else c.get_da9272_temperature()
             return {"temperature": float(t) if t is not None else -999.0,
                     "ok": t is not None}
         except Exception:
@@ -664,8 +820,10 @@ class Worker:
         # having it here protects standalone uses (tests, smoke runs).
         if self.cornea is not None:
             try:
-                self.cornea.system_power_off()
-                log.info("system_power_off OK during shutdown")
+                if self.is_argo:
+                    self._close_argo()
+                else:
+                    self.cornea.system_power_off()
             except Exception as e:
                 log.warning("system_power_off during shutdown raised: %s", e)
         # Returning {"goodbye": True} signals the main loop to break.
@@ -697,6 +855,7 @@ def main() -> int:
         "getBrightness":        worker.cmd_getBrightness,
         "getPanelId":           worker.cmd_getPanelId,
         "getTemperature":       worker.cmd_getTemperature,
+        "getPower":             worker.cmd_getPower,
         "sendImage":            worker.cmd_sendImage,
         "setXFlip":             worker.cmd_setXFlip,
         "setYFlip":             worker.cmd_setYFlip,
@@ -761,9 +920,15 @@ def main() -> int:
                 "SERIAL_MISMATCH",
                 "BRIGHTNESS_SET_FAILED",
                 "IMAGE_TRANSFER_FAILED",
+                "DUT_REMOVAL_UNCONFIRMED",
+                "DUT_FAULT_LATCHED",
+                "HardwareVariantMismatchError",
             ):
                 if candidate in message:
-                    error_code = candidate
+                    error_code = (
+                        "HARDWARE_VARIANT_MISMATCH"
+                        if candidate == "HardwareVariantMismatchError" else candidate
+                    )
                     break
             emit(err(req_id, message, error_code))
         finally:

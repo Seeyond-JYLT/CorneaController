@@ -33,7 +33,7 @@ CorneaWidget 內建 TCP server，供其他應用程式遠端控制設備。
 
 | 指令 | 參數 | 回應 | 說明 |
 |------|------|------|------|
-| `powerOn` | `serial`、`variant`（選填） | `success` | 開啟設備（可指定 variant） |
+| `powerOn` | `serial`、`variant`（Argo 必填） | `success` | 開啟設備 |
 | `powerOff` | `serial` | `success` | 關閉設備 |
 | `setBrightness` | `serial`、`level` | `success` | 設定亮度（0.0-1.0），自動啟動溫度保護 |
 | `setFlip` | `serial`、`x`、`y` | `success` | 設定 X/Y 翻轉 |
@@ -53,7 +53,8 @@ CorneaWidget 內建 TCP server，供其他應用程式遠端控制設備。
 | `isConnected` | `serial` | `connected` | 檢查連線狀態 |
 | `getPanelId` | `serial` | `panelId` | 取得 Panel ID |
 | `getTemperature` | `serial` | `temperature` | 取得 RJ1 溫度 |
-| getVersions | serial | software_version、ar_display_lab_lib、rj1lib_external | 取得軟體及套件版本 |
+| `getPower` | `serial` | `vsys_power_mw`、`vddio_power_mw` | 取得 VSYS/VDDIO 功率（mW） |
+| `getVersions` | `serial` | `software_version`、`ar_display_lab_lib`、`rj1lib_external` | 取得軟體及套件版本 |
 | `getStatus` | （無） | `devices[]` | 取得所有設備狀態 |
 | `listDevices` | （無） | `devices[]` | 列出所有設備序號 |
 | `refreshDevices` | （無） | `deviceCount` | 重新掃描設備 |
@@ -72,7 +73,9 @@ CorneaWidget 內建 TCP server，供其他應用程式遠端控制設備。
 → {"success": true, "cmd": "powerOn", "serial": "LITE20240101"}
 ```
 支援的 variant：`standard`、`F33R`、`F33L`、`F33LP`、`F43V3`（MAX77675@0x44、MAX77713@0x65）
-> 更換 variant 時，請先執行 `powerOff`，再以新 variant 執行 `powerOn`。設備若仍為 powered-on 狀態，現有 `powerOn` 會回覆成功但不會重新初始化或切換 variant。
+> Argo 每次 `powerOn` 都要帶目前 DUT 的完整型號，例如 `F43V2`、`F43V3`、`V25LV1` 或 `V25RV1`。已上電時要求不同型號會回 `HARDWARE_VARIANT_MISMATCH`。
+>
+> 先執行 `powerOff`，收到 `success: true` 後才能拆換 Argo DUT。放電未確認時會回失敗，須再次執行 `powerOff` 驗證。換料後以新 DUT 的型號呼叫 `powerOn`。
 
 **關閉設備：**
 ```json
@@ -129,12 +132,29 @@ CorneaWidget 內建 TCP server，供其他應用程式遠端控制設備。
 → {"cmd": "getTemperature", "serial": "LITE20240101", "success": true, "data": {"temperature": 42.5}}
 ```
 
+**取得功率：**
+```json
+{"cmd": "getPower", "serial": "LITE20240101"}
+→ {"cmd": "getPower", "serial": "LITE20240101", "success": true, "data": {"vsys_power_mw": 512.3, "vddio_power_mw": 58.7}}
+```
+`getPower` 需要 `serial`。數值來自 RJ1 的
+`pwr["vsys"].get_power()` 與 `pwr["vddio"].get_power()`；驅動回傳的
+瓦特值會轉換為毫瓦（mW）。設備不存在、未連線、讀值缺少或無效時，
+TCP 會回傳 `success: false` 及 `POWER_READ_FAILED`，不會把 `-999.0`
+內部 sentinel 當成成功讀值。
+例如：
+```json
+{"cmd": "getPower", "serial": "LITE20240101"}
+→ {"cmd": "getPower", "serial": "LITE20240101", "success": false, "errorCode": "POWER_READ_FAILED", "error": "POWER_READ_FAILED: device not found or not connected"}
+```
+
 **取得軟體及套件版本：**
 ```json
 {"cmd": "getVersions", "serial": "LITE20240101"}
-→ {"cmd": "getVersions", "success": true, "data": {"software_version": "1.1.32", "ar_display_lab_lib": "<installed version>", "rj1lib_external": "<installed version>"}}
+→ {"cmd": "getVersions", "serial": "LITE20240101", "success": true, "data": {"software_version": "1.1.33", "ar_display_lab_lib": "<installed version>", "rj1lib_external": "<installed version>"}}
 ```
-getVersions requires a serial parameter. Package-version lookup uses the corresponding initialized, connected Python instance; unavailable package values remain empty. It is read-only and does not power or otherwise change the device. If one or both package version fields are unavailable, the response still has success true; data keeps all three fields, with an empty string for each unavailable package version. Omitting serial retains the existing success false error response.
+`getVersions` requires a serial parameter. Package-version lookup uses the corresponding initialized, connected Python instance; unavailable package values remain empty. It is read-only and does not power or otherwise change the device. If one or both package version fields are unavailable, the response still has `success: true`; `data` keeps all three fields, with an empty string for each unavailable package version. Omitting `serial` retains the existing `success: false` error response.
+
 **列出設備：**
 ```json
 {"cmd": "listDevices"}
@@ -179,6 +199,7 @@ print(send_command("setBrightness", serial="LITE20240101", level=0.05))         
 print(send_command("listImages"))                                               # 列出可用圖片
 print(send_command("sendImageByName", serial="LITE20240101", name="720x720_Black.png"))  # 用名稱發送
 print(send_command("sendImage", serial="LITE20240101", path="D:/test/image.png"))        # 用路徑發送
+print(send_command("getPower", serial="LITE20240101"))                                    # 讀取 VSYS/VDDIO 功率（mW）
 print(send_command("getVersions", serial="LITE20240101"))
 print(send_command("powerOff", serial="LITE20240101"))                          # 關閉設備
 ```
@@ -197,6 +218,7 @@ print(send_command("powerOff", serial="LITE20240101"))                          
 | `Missing 'serial' parameter` | 缺少必要參數 |
 | `Device not found: XXX` | 序號不存在 |
 | `Device not connected: XXX` | 設備未開啟 |
+| `POWER_READ_FAILED: ...` | VSYS/VDDIO 功率缺少、無效或讀取失敗 |
 | `Unknown command: XXX` | 不認識的指令 |
 
 ### 6.2 sendImage / sendImageByName 錯誤

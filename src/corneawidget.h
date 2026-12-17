@@ -19,6 +19,10 @@ struct ApiResult {
     QString requestId;
     int timeoutMs = 0;
     QString deviceState;
+    QString serial;
+    QString temperatureHealth;
+    double temperature = -999.0;
+    qint64 temperatureAgeMs = -1;
 
     static ApiResult ok(const QString &requestId = QString()) {
         ApiResult result;
@@ -121,11 +125,15 @@ public:
     QString lastErrorForSerial(const QString &serial) const;
     QString getVariantBySerial(const QString &serial) const;
     QString deviceStateBySerial(const QString &serial) const;
+    QString temperatureHealthBySerial(const QString &serial) const;
+    QVariantMap temperatureStatusBySerial(const QString &serial) const;
     QString sessionStateBySerial(const QString &serial) const;
     int powerDeadlineMs() const;
     void markPowerStateUnknownBySerial(const QString &serial,
                                        const QString &reason);
-    QVariantMap getPowerBySerial(const QString &serial) const;  // {vsys_power_mw, vddio_power_mw}
+    // On success returns both *_power_mw values; failures include
+    // power_error and use -999.0 sentinels.
+    QVariantMap getPowerBySerial(const QString &serial) const;
     QVariantMap getPackageVersionsBySerial(const QString &serial) const;
 
     // === Image Access (for TCP API) ===
